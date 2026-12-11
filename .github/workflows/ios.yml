@@ -24,7 +24,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 90
     # Job-level, so the steps' if: conditions can see them. A step cannot
     # test its own env in its if:, which made the upload skip silently.
