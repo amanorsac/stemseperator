@@ -34,10 +34,15 @@ const SEGMENT = 343980;
 const OVERLAP = Math.floor(SEGMENT / 8);
 const STRIDE = SEGMENT - OVERLAP;
 
-const MODEL_FILE = 'htdemucs_6s_fp16weights.onnx';
-const MODEL_URL = `https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/${MODEL_FILE}`;
+// Pre-optimised by tools/optimize_demucs.cjs from htdemucs_6s_fp16weights.onnx.
+// The original needs about 4.4 GB just to open, which is what failed as
+// "Exception during initialization: bad allocation"; this opens in about
+// 400 MB, runs as fast and gives exactly the same stems.
+const MODEL_FILE = 'htdemucs_6s_opt.onnx';
+const OLD_MODEL_FILE = 'htdemucs_6s_fp16weights.onnx';
+const MODEL_SHA256 = '6b154b493889f592652fc240f6fd89fd3c90b440f115965006dc936e49bfb87d';
 /** Roughly what the download weighs, for telling the user before it starts. */
-const MODEL_BYTES = 136 * 1024 * 1024;
+const MODEL_BYTES = 284794900;
 
 /**
  * The second network: a "karaoke" model from Ultimate Vocal Remover, which
@@ -84,6 +89,7 @@ const HD_ORDER = ['bass', 'drums', 'other', 'vocals', 'guitar', 'piano'];
  * karaoke model but far cleaner. Both take 4 s pieces at hop 441.
  */
 const MODELS_RELEASE = 'https://github.com/amanorsac/stemseperator/releases/download/models-v1';
+const MODEL_URL = `${MODELS_RELEASE}/${MODEL_FILE}`;
 const HD_VOCALS_FILE = 'melband_vocals_kj.onnx';
 const HD_VOCALS_URL = `${MODELS_RELEASE}/${HD_VOCALS_FILE}`;
 const HD_VOCALS_BYTES = 900 * 1024 * 1024;
@@ -213,7 +219,7 @@ class StemSeparator {
   }
 
   modelReady() {
-    try { return fs.statSync(this.modelPath).size > 100 * 1024 * 1024; } catch { return false; }
+    try { return fs.statSync(this.modelPath).size === MODEL_BYTES; } catch { return false; }
   }
 
   karaokeReady() {
@@ -253,7 +259,11 @@ class StemSeparator {
    */
   downloadModel(onProgress) {
     if (this.modelReady()) return Promise.resolve(this.modelPath);
-    return this.fetchModel(MODEL_URL, this.modelPath, MODEL_BYTES, onProgress);
+    return this.fetchModel(MODEL_URL, this.modelPath, MODEL_BYTES, onProgress, MODEL_SHA256).then(target => {
+      // The unoptimised network it replaces is no use any more.
+      fs.rm(path.join(this.modelFolder, OLD_MODEL_FILE), { force: true }, () => {});
+      return target;
+    });
   }
 
   downloadKaraoke(onProgress) {
@@ -281,7 +291,7 @@ class StemSeparator {
     return this.fetchModel(HD_KARAOKE_URL, this.hdKaraokePath, HD_KARAOKE_BYTES, onProgress);
   }
 
-  fetchModel(startUrl, target, expectedBytes, onProgress) {
+  fetchModel(startUrl, target, expectedBytes, onProgress, sha256 = null) {
     fs.mkdirSync(this.modelFolder, { recursive: true });
     const partial = `${target}.part`;
 
@@ -309,13 +319,29 @@ class StemSeparator {
           onProgress?.(Math.min(1, received / total));
         });
         response.pipe(file);
-        file.on('finish', () => file.close(() => resolve()));
+        // A connection that drops part-way can still end "cleanly", and a
+        // short file then passed for a model and failed to open.
+        let aborted = false;
+        response.on('aborted', () => { aborted = true; });
+        file.on('finish', () => file.close(() => {
+          const declared = Number(headers['content-length']) || 0;
+          if (aborted || (declared && received !== declared)) {
+            reject(new Error('The model download was cut off. Check the connection and try again.'));
+          } else {
+            resolve();
+          }
+        }));
         file.on('error', reject);
         response.on('error', reject);
       }).on('error', reject);
     });
 
     return fetchTo(startUrl, 0).then(async () => {
+      if (sha256) {
+        const hash = crypto.createHash('sha256');
+        await new Promise((resolve, reject) => fs.createReadStream(partial).on('data', chunk => hash.update(chunk)).on('end', resolve).on('error', reject));
+        if (hash.digest('hex') !== sha256) throw new Error('The model download arrived damaged. Try again.');
+      }
       await fsp.rename(partial, target);
       return target;
     }).catch(async error => {
@@ -339,6 +365,11 @@ class StemSeparator {
   configure({ provider = 'cpu' } = {}) {
     const wanted = provider === 'dml' && process.platform === 'win32' ? 'dml' : 'cpu';
     if (wanted !== this.wantedProvider) {
+      // Let every network go before forgetting it, so its memory is freed now
+      // rather than whenever the garbage collector gets round to it.
+      const { releaseSession } = require('./ortSession.cjs');
+      for (const model of [this.karaoke, this.quick, this.hd, this.hdVocals, this.hdKaraoke]) model?.release().catch(() => {});
+      releaseSession(this.session);
       this.session = null;
       this.karaoke = null;
       this.quick = null;
@@ -372,18 +403,34 @@ class StemSeparator {
 
   async open() {
     if (this.session) return this.session;
-    const ort = require('onnxruntime-node');
-    const options = this.sessionOptions();
-    try {
-      this.session = await ort.InferenceSession.create(this.modelPath, options);
-      this.provider = this.wantedProvider || 'cpu';
-    } catch (error) {
-      if (this.wantedProvider !== 'dml') throw error;
-      // The card could not be opened; the processor always can.
-      this.session = await ort.InferenceSession.create(this.modelPath, { ...options, executionProviders: ['cpu'] });
-      this.provider = 'cpu';
-    }
+    await this.keepOnly('demucs');
+    const { openSession } = require('./ortSession.cjs');
+    // Without the memory pool, as the other networks already run: with it
+    // the pool grows across pieces and a full separation peaked at 4.7 GB
+    // instead of 2.5 GB, for about 4% more speed.
+    // Falls back to the processor, then to low-memory mode, by itself.
+    const opened = await openSession(this.modelPath, this.mdxOptions());
+    this.session = opened.session;
+    this.provider = opened.provider;
     return this.session;
+  }
+
+  /**
+   * One network in memory at a time. Each one held on after use, so a
+   * machine that had run HD carried three large networks at once and the
+   * next one to open was refused its memory. The others are let go before
+   * any opens; each is opened again, in seconds, when it is next needed.
+   */
+  async keepOnly(name) {
+    const { releaseSession } = require('./ortSession.cjs');
+    if (name !== 'demucs' && this.session) {
+      const session = this.session;
+      this.session = null;
+      await releaseSession(session);
+    }
+    for (const other of ['karaoke', 'quick', 'hd', 'hdVocals', 'hdKaraoke']) {
+      if (other !== name && this[other]) await this[other].release();
+    }
   }
 
   /**
@@ -466,10 +513,12 @@ class StemSeparator {
       if (hd && this.hdKaraokeReady()) {
         // The HD karaoke network returns what it keeps: the backing vocals.
         const { RoformerModel } = require('./roformer.cjs');
+        await this.keepOnly('hdKaraoke');
         this.hdKaraoke ??= new RoformerModel({ ...MELBAND_SPEC, modelPath: this.hdKaraokePath, sessionOptions: this.roformerOptions(), remember: this.deviceMemory(HD_KARAOKE_FILE) });
         [[backingL, backingR]] = await this.hdKaraoke.separate(left, right, (fraction, info) => onProgress?.(fraction * 0.97, info), () => this.cancelled);
       } else {
         const { MdxModel } = require('./mdx.cjs');
+        await this.keepOnly('karaoke');
         this.karaoke ??= new MdxModel({ ...KARAOKE_SPEC, modelPath: this.karaokePath, sessionOptions: this.mdxOptions() });
         [backingL, backingR] = await this.karaoke.separate(
           left, right, fraction => onProgress?.(fraction * 0.97), () => this.cancelled,
@@ -527,6 +576,7 @@ class StemSeparator {
     this.cancelled = false;
     try {
       const { RoformerModel } = require('./roformer.cjs');
+      await this.keepOnly('hd');
       this.hd ??= new RoformerModel({ modelPath: this.hdPath, sessionOptions: this.roformerOptions(), remember: this.deviceMemory(HD_FILE) });
       const stems = await this.hd.separate(left, right, (fraction, info) => onProgress?.(fraction * 0.98, info), () => this.cancelled);
       await fsp.mkdir(cache.folder, { recursive: true });
@@ -557,6 +607,7 @@ class StemSeparator {
     this.cancelled = false;
     try {
       const { RoformerModel } = require('./roformer.cjs');
+      await this.keepOnly('hdVocals');
       this.hdVocals ??= new RoformerModel({ ...MELBAND_SPEC, modelPath: this.hdVocalsPath, sessionOptions: this.roformerOptions(), remember: this.deviceMemory(HD_VOCALS_FILE) });
       const [[vocL, vocR]] = await this.hdVocals.separate(left, right, (fraction, info) => onProgress?.(fraction * 0.97, info), () => this.cancelled);
       const instL = new Float32Array(left.length);
@@ -593,6 +644,7 @@ class StemSeparator {
     this.cancelled = false;
     try {
       const { MdxModel } = require('./mdx.cjs');
+      await this.keepOnly('quick');
       this.quick ??= new MdxModel({ ...QUICK_SPEC, modelPath: this.quickPath, sessionOptions: this.mdxOptions() });
       const [instL, instR] = await this.quick.separate(
         left, right, fraction => onProgress?.(fraction * 0.97), () => this.cancelled,

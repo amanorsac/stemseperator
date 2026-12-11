@@ -14,6 +14,7 @@
  * learned on exactly that and nothing else will do. A song is fed through as
  * overlapping pieces cross-faded with a Hann window, the way UVR does it.
  */
+const { openSession, releaseSession } = require('./ortSession.cjs');
 
 const { FFTPlan } = require('./fft.cjs');
 
@@ -49,9 +50,15 @@ class MdxModel {
     this.session = null;
   }
 
+  /** Let go of the network's memory; it is opened again when next needed. */
+  async release() {
+    const session = this.session;
+    this.session = null;
+    await releaseSession(session);
+  }
+
   async open() {
     if (this.session) return this.session;
-    const ort = require('onnxruntime-node');
     const base = this.spec.sessionOptions || {
       executionProviders: ['cpu'],
       graphOptimizationLevel: 'all',
@@ -68,12 +75,9 @@ class MdxModel {
       enableCpuMemArena: false,
       enableMemPattern: false,
     };
-    try {
-      this.session = await ort.InferenceSession.create(this.spec.modelPath, options);
-    } catch (error) {
-      if (!options.executionProviders.includes('dml')) throw error;
-      this.session = await ort.InferenceSession.create(this.spec.modelPath, { ...options, executionProviders: ['cpu'] });
-    }
+    const { session, provider } = await openSession(this.spec.modelPath, options);
+    this.session = session;
+    this.provider = provider;
     return this.session;
   }
 

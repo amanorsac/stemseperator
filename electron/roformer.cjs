@@ -12,6 +12,7 @@
  * A song goes through as overlapping four-second pieces cross-faded with a
  * raised-cosine window, so each piece's less reliable edges are blended.
  */
+const { openSession, releaseSession } = require('./ortSession.cjs');
 
 const { FFTPlan } = require('./fft.cjs');
 
@@ -47,9 +48,16 @@ class RoformerModel {
   }
 
   async createSession(provider) {
-    const ort = require('onnxruntime-node');
     const base = this.sessionOptions || { graphOptimizationLevel: 'all' };
-    return ort.InferenceSession.create(this.modelPath, { ...base, executionProviders: provider === 'dml' ? ['dml', 'cpu'] : ['cpu'] });
+    const opened = await openSession(this.modelPath, { ...base, executionProviders: provider === 'dml' ? ['dml', 'cpu'] : ['cpu'] });
+    return opened;
+  }
+
+  /** Let go of the network's memory; it is opened again when next needed. */
+  async release() {
+    const session = this.session;
+    this.session = null;
+    await releaseSession(session);
   }
 
   /**
@@ -61,14 +69,10 @@ class RoformerModel {
     const wanted = this.sessionOptions?.executionProviders?.[0] || 'cpu';
     const remembered = wanted === 'dml' ? this.remember?.get?.() : null;
     const first = remembered || wanted;
-    try {
-      this.session = await this.createSession(first);
-      this.provider = first;
-    } catch (error) {
-      if (first === 'cpu') throw error;
-      this.session = await this.createSession('cpu');
-      this.provider = 'cpu';
-    }
+    // Falls back to the processor, and then to low-memory mode, by itself.
+    const opened = await this.createSession(first);
+    this.session = opened.session;
+    this.provider = opened.provider;
     // Asked for the card and nothing decided yet: race it against the
     // processor on the first piece and keep whichever wins.
     this.needsRace = wanted === 'dml' && !remembered && this.provider === 'dml';
@@ -85,17 +89,33 @@ class RoformerModel {
     // The first run on either device carries warm-up; take the second.
     await this.session.run(feeds);
     const card = await timed(this.session);
-    const cpu = await this.createSession('cpu');
+    // One copy of the network at a time: holding both is what ran
+    // smaller machines out of memory. The card's session is opened again
+    // if it turns out to be the faster.
+    await this.release();
+    let opened;
+    try {
+      opened = await this.createSession('cpu');
+    } catch (error) {
+      // The processor cannot hold it at all: stay on the card.
+      this.remember?.set?.('dml');
+      this.session = (await this.createSession('dml')).session;
+      this.provider = 'dml';
+      return card.out;
+    }
+    const cpu = opened.session;
     await cpu.run(feeds);
     const proc = await timed(cpu);
     if (proc.ms < card.ms) {
-      try { await this.session.release?.(); } catch { /* fine */ }
       this.session = cpu;
       this.provider = 'cpu';
       this.remember?.set?.('cpu');
       return proc.out;
     }
-    try { await cpu.release?.(); } catch { /* fine */ }
+    await releaseSession(cpu);
+    const back = await this.createSession('dml');
+    this.session = back.session;
+    this.provider = back.provider;
     this.remember?.set?.('dml');
     return card.out;
   }

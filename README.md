@@ -31,7 +31,7 @@ Windows when the graphics card is switched on in Settings):
   vocals, and what it removes is the lead. The two always add back up to the
   vocals exactly.
 
-The models are downloaded once (136 MB, 53 MB, 53 MB; HD: 353 MB, 880 MB, 880 MB) the first time
+The models are downloaded once (272 MB, 53 MB, 53 MB; HD: 353 MB, 880 MB, 880 MB) the first time
 each is needed. A song split once opens instantly from the library after
 that.
 

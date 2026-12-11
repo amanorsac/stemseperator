@@ -1,0 +1,33 @@
+# Pre-optimises the Demucs network and publishes it beside the other
+# models in the "models-v1" release, where the app downloads it from.
+# See tools/optimize_demucs.cjs for why. Run by hand, and again whenever
+# the app's onnxruntime-node version changes.
+name: Models (Demucs)
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  optimise:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: The app's own runtime
+        run: npm install --ignore-scripts --no-save onnxruntime-node@$(node -p "require('./package.json').dependencies['onnxruntime-node']")
+      - name: Original model
+        run: |
+          mkdir -p work
+          curl -sSL --fail -o work/htdemucs_6s_fp16weights.onnx https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s_fp16weights.onnx
+      - name: Optimise and verify
+        run: node tools/optimize_demucs.cjs work/htdemucs_6s_fp16weights.onnx work/htdemucs_6s_opt.onnx
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: models-v1
+          files: |
+            work/htdemucs_6s_opt.onnx
+            work/htdemucs_6s_opt.onnx.json

@@ -284,7 +284,7 @@ async function prepare44k(buffer) {
 let progressSink = null;
 bridge?.onStemProgress?.(({ stage, fraction, info }) => {
   const labels = {
-    download: ['Downloading the separation model…', 'About 136 MB, once only.'],
+    download: ['Downloading the separation model…', 'About 272 MB, once only.'],
     'download-karaoke': ['Downloading the vocal model…', 'About 53 MB, once only.'],
     'download-quick': ['Downloading the quick model…', 'About 53 MB, once only.'],
     'download-hd': ['Downloading the HD model…', 'About 353 MB, once only.'],
