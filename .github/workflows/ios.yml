@@ -54,10 +54,12 @@ jobs:
           for name in APPLE_DIST_P12 ASC_KEY_ID ASC_ISSUER_ID; do
             v="${!name}"; case "$v" in *.p12|*.p8|*.pem|*.b64) echo "::error::$name holds a filename, not the file's contents"; exit 1;; esac
           done
-      - name: Pick the newest Xcode on the runner
+      - name: Pick the newest Xcode 16 on the runner
         run: |
+          # Xcode 26 fails to fetch the ONNX Runtime package ("could not read
+          # Username"); Xcode 16 fetches and builds it.
           ls -d /Applications/Xcode*.app
-          latest=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          latest=$(ls -d /Applications/Xcode_16*.app | sort -V | tail -1)
           sudo xcode-select -s "$latest"
           xcodebuild -version
       - name: XcodeGen
