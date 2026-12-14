@@ -30,3 +30,13 @@ Inter (typeface)
 JetBrains Mono (typeface)
   JetBrains. SIL Open Font License 1.1.
   See renderer/fonts/LICENSE-JetBrainsMono.txt
+
+Signalsmith Stretch (time-stretch and pitch-shift for practice speed and key)
+  Signalsmith Audio. MIT License.
+  https://github.com/Signalsmith-Audio/signalsmith-stretch
+  See renderer/vendor/SignalsmithStretch.LICENSE.txt
+
+lamejs (MP3 encoder, a JavaScript port of LAME), included unmodified
+  Copyright the LAME project and lamejs contributors.
+  GNU Lesser General Public License 3.0. See renderer/vendor/lame.LICENSE.txt
+  https://lame.sourceforge.io and https://github.com/zhuker/lamejs

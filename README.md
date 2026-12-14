@@ -42,7 +42,20 @@ that.
   never stops the music. The original song plays while it's being separated.
 - Export the selected stems as separate files, or everything that's audible
   as one mix — an instrumental with no lead vocal, a bass-only track,
-  whatever the switches say. WAV, 44.1 or 48 kHz, 16 or 24 bit.
+  whatever the switches say. WAV or FLAC (44.1 or 48 kHz, 16 or 24 bit) or
+  MP3 (128 to 320 kbps). Ready-made mixes (karaoke, instrumental, a
+  cappella, no drums, no bass…) apply or export in one click.
+- Drag a stem by its icon straight into a DAW or a folder.
+- Practise with the song: speed from 50% to 150% without changing pitch, key
+  up or down six semitones without changing speed, A–B loops drawn on the
+  waveform (and kept per song), a metronome on the song's own beats and a
+  one-bar count-in. Exports can carry the practice speed and key, or just
+  the loop.
+- Tempo, key and chords, worked out from the stems on this computer: the
+  drums give the beat, the pitched instruments the harmony and the bass the
+  chord's root. Chords show along the waveform and under the player,
+  transposed with the key. The vocal and bass rows save their tune as MIDI.
+- Each song remembers its mix, practice settings, loops and analysis.
 - Batch: queue a folder of songs; each is separated and its stems saved to
   the output folder.
 
@@ -144,3 +157,18 @@ device id, which the standard treats as a wiped machine.
   song being split never freezes the window.
 - `renderer/` — the whole interface: one HTML page, no framework, no build
   step. Icons are from [Lucide](https://lucide.dev) (ISC).
+
+## What else is in it
+
+- `renderer/analysis-core.js`: tempo (onset autocorrelation and dynamic-
+  programming beat tracking), key (Krumhansl–Kessler profiles weighed with
+  the chords found), chords (chroma templates smoothed by Viterbi, rooted by
+  the bass stem) and YIN pitch tracking to MIDI. Pure functions, run in
+  `analysis-worker.js`.
+- `renderer/audio-core.js`: WAV and a FLAC encoder (fixed predictors,
+  stereo decorrelation, Rice coding; bit-exact against ffmpeg's decoder).
+- `renderer/vendor/SignalsmithStretch.js`: Signalsmith Stretch (MIT), the
+  pitch shifter behind speed and key.
+- `renderer/vendor/lame.min.js`: LAME's MP3 encoder (lamejs, LGPL 3.0),
+  shipped unmodified as its own file.
+

@@ -214,7 +214,7 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;heigh
 .switch.on:before{transform:translateX(20px)}
 .stem-name{font-size:15px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .stem-wave{align-self:stretch;min-height:26px;max-height:48px;margin:auto 0;height:min(100%,48px);position:relative}
-.stem-wave canvas{width:100%;height:100%;display:block}
+.stem-wave canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
 .stem-divider{width:1px;height:30px;background:var(--line-2)}
 .gain{width:150px;accent-color:var(--blue-2)}
 .gain-label{font-family:var(--mono);font-variant-numeric:tabular-nums;color:#c8d2e6;font-size:13px;min-width:66px}
@@ -484,3 +484,157 @@ input[type=range]:focus-visible::-webkit-slider-thumb{box-shadow:0 0 0 3px var(-
   .export-panel{padding:10px 14px;gap:10px}
   .export-summary{display:none}
 }
+
+/* ---------------------------------------------------------------- song meta: key and tempo */
+.song-title{min-width:0;display:flex;flex-direction:column;gap:4px}
+.song-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.meta-chip{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 9px;border-radius:999px;background:var(--panel-2);border:1px solid var(--line-2);font-size:12px;color:#c8d2e6;white-space:nowrap}
+.meta-chip em{font-style:normal;font-family:var(--mono);font-variant-numeric:tabular-nums;color:#fff}
+.meta-chip svg{width:13px;height:13px;color:var(--blue-2)}
+.meta-chip.busy{color:var(--muted)}
+.meta-chip.bpm button{font-size:11px;font-weight:700;padding:1px 6px;border-radius:6px;color:var(--muted);border:1px solid transparent}
+.meta-chip.bpm button:hover{color:#fff;border-color:var(--line-2);background:var(--panel)}
+.meta-chip.shifted em{color:#ffd36b}
+.spinner.tiny{width:12px;height:12px;flex:0 0 12px;border-width:2px}
+
+/* ---------------------------------------------------------------- waveform: loop and bars */
+.bar-ticks{position:absolute;inset:0;pointer-events:none}
+.bar-ticks i{position:absolute;top:0;bottom:0;width:1px;background:rgba(148,163,184,.14)}
+.loop-region{position:absolute;top:-4px;bottom:-4px;background:rgba(255,196,61,.13);border-left:2px solid #ffc43d;border-right:2px solid #ffc43d;border-radius:4px}
+.loop-region.off{background:rgba(148,163,184,.08);border-color:rgba(148,163,184,.5)}
+.loop-region .edge{position:absolute;top:0;bottom:0;width:12px;cursor:ew-resize}
+.loop-region .edge.a{left:-7px}.loop-region .edge.b{right:-7px}
+.wave-wrap.dragging{cursor:ew-resize}
+
+/* The chords along the song, under its waveform. */
+.chord-lane{position:relative;height:22px;flex:0 0 22px;border-radius:6px;background:rgba(7,11,20,.55);overflow:hidden;cursor:pointer}
+.chord-lane .chord{position:absolute;top:0;bottom:0;display:flex;align-items:center;padding-left:5px;font:600 11px var(--mono);color:#c8d2e6;border-left:1px solid rgba(148,163,184,.25);white-space:nowrap;overflow:hidden}
+.chord-lane .chord.nc{color:var(--muted-2)}
+.chord-lane .chord.now{background:rgba(26,125,255,.28);color:#fff}
+
+/* ---------------------------------------------------------------- practice */
+.practice{display:flex;align-items:center;gap:8px;margin-top:10px;padding-top:10px;border-top:1px solid var(--line);min-width:0}
+.chord-now{display:flex;align-items:baseline;gap:8px;flex:0 0 auto;min-width:112px;padding:4px 12px;border-radius:10px;background:var(--bg-2);border:1px solid var(--line-2)}
+.chord-now b{font:700 22px var(--mono);letter-spacing:-.02em;min-width:44px}
+.chord-now small{font:12px var(--mono);color:var(--muted);white-space:nowrap}
+.pgroup{display:flex;align-items:center;gap:6px;padding:0 10px 0 0;border-right:1px solid var(--line)}
+.plabel{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--muted);margin-right:2px}
+.plabel svg{width:15px;height:15px}
+.step{width:28px;height:28px;border-radius:8px;background:var(--panel);border:1px solid var(--line-2);display:grid;place-items:center;color:#e2e8f3}
+.step:hover{background:var(--panel-2)}
+.step svg{width:14px;height:14px}
+.speed{width:110px}
+.pvalue{font-style:normal;font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:13px;min-width:44px;text-align:center;color:#fff}
+.pvalue.changed{color:#ffd36b}
+.chip-btn{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 11px;border-radius:9px;background:var(--panel);border:1px solid var(--line-2);font-size:13px;font-weight:600;color:#e2e8f3;white-space:nowrap}
+.chip-btn:hover{background:var(--panel-2)}
+.chip-btn svg{width:15px;height:15px}
+.chip-btn.icon{width:30px;padding:0;justify-content:center}
+.chip-btn em{font-style:normal}
+.chip-btn[aria-pressed="true"]{background:rgba(255,196,61,.16);border-color:rgba(255,196,61,.6);color:#ffd36b}
+#click-toggle[aria-pressed="true"]{background:rgba(26,125,255,.2);border-color:var(--blue-2);color:#fff}
+.loops{min-width:0;flex:1 1 auto}
+.pgroup{flex:0 0 auto}
+.loops.pgroup{flex:0 0 auto}
+.loop-list{display:flex;gap:6px;min-width:0;overflow-x:auto;scrollbar-width:none;flex:0 1 auto}
+.loop-list:empty{display:none}
+.loop-list::-webkit-scrollbar{display:none}
+.loop-chip{display:inline-flex;align-items:center;gap:4px;height:26px;padding:0 4px 0 10px;border-radius:999px;background:var(--bg-2);border:1px solid var(--line-2);font-size:12px;color:#c8d2e6;white-space:nowrap;flex:0 0 auto}
+.loop-chip.active{border-color:#ffc43d;color:#ffd36b}
+.loop-chip .name{outline:none;cursor:pointer;max-width:120px;overflow:hidden;text-overflow:ellipsis}
+.loop-chip .name[contenteditable="true"]{cursor:text;background:var(--panel);padding:0 4px;border-radius:4px}
+.loop-chip .x{width:18px;height:18px;border-radius:50%;display:grid;place-items:center;color:var(--muted)}
+.loop-chip .x:hover{color:var(--danger);background:rgba(255,92,106,.1)}
+.loop-chip .x svg{width:12px;height:12px}
+#practice-reset{margin-left:auto}
+
+/* ---------------------------------------------------------------- stems: quiet rows, drag */
+.section-actions{display:flex;align-items:center;gap:8px}
+.primary.small{padding:8px 16px;font-size:13px;border-radius:10px;box-shadow:0 6px 16px var(--blue-glow)}
+.primary.small svg{width:16px;height:16px}
+.stem-icon{cursor:grab}
+.stem-icon:active{cursor:grabbing}
+.stem-row.quiet .stem-name{color:var(--muted)}
+.quiet-tag{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#c8d2e6;background:rgba(7,11,20,.85);border:1px solid var(--line-2);border-radius:999px;padding:2px 9px;white-space:nowrap;pointer-events:none}
+/* Quiet stems draw as a hairline on the shared scale: no extra dimming needed. */
+.stem-name{display:flex;align-items:center;min-width:0}
+.stem-name .label{overflow:hidden;text-overflow:ellipsis}
+
+/* The ready-made mixes menu: apply one, or export it in one click. */
+.menu .menu-head{padding:8px 12px 4px;font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted-2)}
+.menu .mix-item{display:flex;align-items:center;gap:4px}
+.menu .mix-item>button:first-child{flex:1}
+.menu .mix-item .mix-export{width:auto;flex:0 0 auto;padding:8px 10px;color:var(--muted)}
+.menu .mix-item .mix-export:hover{color:#fff}
+.menu small{color:var(--muted);font-size:12px;margin-left:auto}
+
+/* ---------------------------------------------------------------- export dialog */
+.export-card{text-align:left;width:min(640px,calc(100vw - 48px));padding:26px 28px 22px}
+.export-card h2{margin-top:0}
+.export-sub{margin:4px 0 16px!important}
+.export-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.export-grid .field.wide{grid-column:1/-1}
+.export-grid .segmented{display:flex}
+.export-grid .segmented button{flex:1;padding:10px 12px}
+.check{display:flex;align-items:center;gap:10px;font-size:14px;color:#e2e8f3;cursor:pointer}
+.check .switch{transform:scale(.85);transform-origin:left center;margin-right:-4px}
+.folder-path{padding:10px 12px;border-radius:10px;background:var(--bg-2);border:1px solid var(--line-2);font:13px var(--mono);color:#e2e8f3;word-break:break-all;user-select:text;line-height:1.5}
+.folder-actions{display:flex;gap:8px;flex-wrap:wrap}
+.export-foot{display:flex;align-items:center;gap:16px;margin-top:20px}
+.export-foot .export-summary{flex:1;color:var(--muted);font-size:12px;white-space:normal;margin:0}
+
+/* ---------------------------------------------------------------- settings: models fold away */
+.models-card summary{display:flex;align-items:center;gap:12px;cursor:pointer;list-style:none;padding:4px 0}
+.models-card summary::-webkit-details-marker{display:none}
+.models-card summary h3{margin:12px 0}
+.models-count{font-size:13px;color:var(--muted)}
+.summary-chevron{margin-left:auto;color:var(--muted)}
+.summary-chevron svg{width:18px;height:18px;transition:transform .15s}
+.models-card[open] .summary-chevron svg{transform:rotate(180deg)}
+
+/* ---------------------------------------------------------------- batch: what will happen */
+.batch-plan{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:4px}
+.batch-plan span{font-size:12px;padding:4px 10px;border-radius:999px;background:var(--panel-2);border:1px solid var(--line-2);color:#c8d2e6}
+
+@media (max-width:1560px){
+  .plabel .ptext{display:none}
+  .speed{width:90px}
+}
+@media (max-width:1180px){
+  .speed{width:70px}
+  .chord-now b{font-size:18px}
+}
+@media (max-height:820px){
+  .practice{margin-top:8px;padding-top:8px}
+  .chord-lane{height:18px;flex-basis:18px}
+  .song-main{gap:6px}
+}
+
+
+.loops-btn em{font-style:normal;font-family:var(--mono);font-size:12px;min-width:0}
+.loops-btn em:empty{display:none}
+.loops-btn [data-icon="chevron-down"] svg{width:13px;height:13px;color:var(--muted)}
+.menu button:disabled{opacity:.5;cursor:default}
+.menu .loop-row .name{outline:none;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.menu .loop-row .name[contenteditable="true"]{background:var(--panel);padding:0 4px;border-radius:4px;cursor:text}
+.menu .loop-row.active .use{color:#ffd36b}
+#click-menu-btn.lit{color:var(--blue-2);border-color:var(--blue-2)}
+#click-menu-btn svg{width:14px;height:14px}
+.menu-range{padding:6px 12px 10px}
+.menu-range input{width:100%}
+/* A narrow window: a slimmer sidebar, and the practice row takes two lines rather than spilling. */
+@media (max-width:1180px){
+  .sidebar{width:214px;flex-basis:214px;padding:22px 12px 14px}
+  .nav button,.nav-help{padding:12px 14px;gap:12px;font-size:14px}
+  .practice{flex-wrap:wrap;row-gap:8px}
+  .chord-now small{display:none}
+  .chord-now{min-width:64px}
+}
+.batch-drop{display:flex;flex-direction:column}
+.batch-empty{flex:1}
+
+/* Waveforms: the bright copy shows the part already played; a line runs
+   through every stem row in step with the song's playhead. */
+.wave-played{clip-path:inset(0 calc(100% - var(--play, 0%)) 0 0)}
+.stem-wave::after{content:"";position:absolute;top:-4px;bottom:-4px;left:calc(var(--play, 0%) - 1px);width:2px;border-radius:1px;background:var(--blue-2);box-shadow:0 0 8px var(--blue-2);opacity:.85;pointer-events:none;z-index:1}
+.stem-wave .quiet-tag{z-index:2}

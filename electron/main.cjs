@@ -7,8 +7,9 @@
  * stays responsive while a song is being split.
  */
 
-const { app, BrowserWindow, ipcMain, dialog, shell, utilityProcess } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, utilityProcess, nativeImage } = require('electron');
 const fs = require('fs/promises');
+const fsSync = require('fs');
 const path = require('path');
 const { StemSeparator, STEMS, QUICK_STEMS, ALL_STEMS, fingerprint } = require('./stems.cjs');
 const { LicenseClient } = require('./license.cjs');
@@ -241,10 +242,12 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle('file:save', async (_event, bytes, suggestedName) => {
+    const ext = path.extname(String(suggestedName)).slice(1).toLowerCase();
+    const kinds = { wav: 'WAV audio', flac: 'FLAC audio', mp3: 'MP3 audio', mid: 'MIDI file' };
     const chosen = await dialog.showSaveDialog(mainWindow, {
-      title: 'Save stem',
-      defaultPath: path.join(app.getPath('music'), suggestedName),
-      filters: [{ name: 'WAV audio', extensions: ['wav'] }],
+      title: ext === 'mid' ? 'Save MIDI' : 'Save stem',
+      defaultPath: path.join(app.getPath('music'), path.basename(String(suggestedName))),
+      filters: [{ name: kinds[ext] || 'Audio', extensions: [kinds[ext] ? ext : 'wav'] }],
     });
     if (chosen.canceled || !chosen.filePath) return null;
     await fs.writeFile(chosen.filePath, Buffer.from(bytes));
@@ -296,6 +299,36 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle('file:reveal', async (_event, target) => { shell.showItemInFolder(String(target)); });
+  /** Open a folder itself (making it first, so a fresh install's folder opens too). */
+  ipcMain.handle('file:open-folder', async (_event, folder) => {
+    const target = path.resolve(String(folder));
+    await fs.mkdir(target, { recursive: true });
+    const error = await shell.openPath(target);
+    if (error) throw new Error(error);
+  });
+
+  /**
+   * Drag a stem out of the window and into a DAW, a folder, anywhere that
+   * takes files. The stem is already a WAV in the cache; it is copied under a
+   * name a person would recognise and handed to the operating system's drag.
+   * This has to answer synchronously, inside the drag's first moment, so it
+   * uses the synchronous file calls.
+   */
+  const dragIcon = nativeImage.createFromPath(path.join(__dirname, '..', 'build', 'icon.png')).resize({ width: 48, height: 48 });
+  ipcMain.on('file:drag-stem', (event, id, stem, tier, name) => {
+    try {
+      if (!/^[0-9a-f]{20}$/.test(String(id)) || !ALL_STEMS.includes(stem)) return;
+      const source = stemFiles.cacheFor(id, tier === 'hd' ? 'hd' : 'standard').files[stem];
+      const folder = path.join(app.getPath('temp'), 'Easy Stems drag');
+      fsSync.mkdirSync(folder, { recursive: true });
+      const safe = path.basename(String(name).replace(/[\\/:*?"<>|]/g, '_')) || `${stem}.wav`;
+      const target = path.join(folder, safe.toLowerCase().endsWith('.wav') ? safe : `${safe}.wav`);
+      fsSync.copyFileSync(source, target);
+      event.sender.startDrag({ file: target, icon: dragIcon.isEmpty() ? nativeImage.createEmpty() : dragIcon });
+    } catch (error) {
+      console.error('Drag failed:', error);
+    }
+  });
   // The place exports go unless the person picks another: their own content
   // folder, per the studio's conventions.
   ipcMain.handle('app:content-folder', async () => {

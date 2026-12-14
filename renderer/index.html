@@ -112,19 +112,32 @@
             <div class="cover" id="cover"><span data-icon="music"></span></div>
             <div class="song-main">
               <div class="song-title-row">
-                <div>
+                <div class="song-title">
                   <b id="song-name"></b>
-                  <small id="song-time-top">0:00 / 0:00</small>
+                  <div class="song-meta">
+                    <small id="song-time-top">0:00 / 0:00</small>
+                    <span class="meta-chip" id="key-chip" hidden title="The song's key, as heard"><span data-icon="music-4"></span><em id="key-chip-label">—</em></span>
+                    <span class="meta-chip bpm" id="bpm-chip" hidden>
+                      <span data-icon="timer"></span><em id="bpm-chip-label">—</em>
+                      <button id="bpm-half" title="Half the tempo: the beat is felt twice as slow">½×</button>
+                      <button id="bpm-double" title="Double the tempo: the beat is felt twice as fast">2×</button>
+                    </span>
+                    <span class="meta-chip busy" id="analysis-chip" hidden><span class="spinner tiny"></span>Listening for tempo, key and chords…</span>
+                  </div>
                 </div>
                 <div class="song-actions">
                   <button class="ghost" id="go-home" title="Back to the library, keeping this song open"><span data-icon="arrow-left"></span>Home</button>
                   <button class="ghost" id="open-song"><span data-icon="folder-open"></span>Open Song</button>
                 </div>
               </div>
-              <div class="wave-wrap" id="song-wave-wrap">
+              <div class="wave-wrap" id="song-wave-wrap" title="Click to jump there. Drag across to loop a section.">
                 <canvas id="song-wave"></canvas>
+                <canvas id="song-wave-played" class="wave-played"></canvas>
+                <div class="bar-ticks" id="bar-ticks"></div>
+                <div class="loop-region" id="loop-region" hidden><i class="edge a" data-edge="a"></i><i class="edge b" data-edge="b"></i></div>
                 <div class="playhead" id="playhead"></div>
               </div>
+              <div class="chord-lane" id="chord-lane" hidden></div>
             </div>
           </div>
           <div class="transport">
@@ -137,6 +150,33 @@
             <span class="vol-icon" data-icon="volume-2"></span>
             <input id="volume" class="volume" type="range" min="0" max="1" step="0.01" value="0.8" aria-label="Volume" />
             <span class="vol-label" id="vol-label">80%</span>
+          </div>
+          <div class="practice" id="practice">
+            <div class="chord-now" id="chord-now" title="The chord playing now, and the one after it">
+              <b id="chord-now-name">—</b><small id="chord-next"></small>
+            </div>
+            <div class="pgroup" title="Slower or faster, without changing the pitch">
+              <span class="plabel" title="Speed"><span data-icon="gauge"></span><span class="ptext">Speed</span></span>
+              <button class="step" id="speed-down" aria-label="Slower" data-icon="minus"></button>
+              <input type="range" id="speed" class="speed" min="50" max="150" step="5" value="100" aria-label="Speed" />
+              <button class="step" id="speed-up" aria-label="Faster" data-icon="plus"></button>
+              <em class="pvalue" id="speed-label">100%</em>
+            </div>
+            <div class="pgroup" title="Move the song up or down, semitone by semitone, without changing the speed">
+              <span class="plabel" title="Key"><span data-icon="music-4"></span><span class="ptext">Key</span></span>
+              <button class="step" id="key-down" aria-label="Down a semitone" data-icon="minus"></button>
+              <em class="pvalue" id="key-label">0</em>
+              <button class="step" id="key-up" aria-label="Up a semitone" data-icon="plus"></button>
+            </div>
+            <div class="pgroup loops">
+              <button class="chip-btn" id="loop-toggle" aria-pressed="false" title="Loop A to B. Drag across the waveform to set it."><span data-icon="repeat"></span><em id="loop-label">Loop</em></button>
+              <button class="chip-btn loops-btn" id="loops-btn" aria-haspopup="menu" title="Kept loops: keep this one, or go back to one you kept"><span data-icon="bookmark-plus"></span><em id="loops-count"></em><span data-icon="chevron-down"></span></button>
+            </div>
+            <div class="pgroup">
+              <button class="chip-btn" id="click-toggle" aria-pressed="false" title="A click on every beat (C)"><span data-icon="audio-lines"></span>Click</button>
+              <button class="chip-btn icon" id="click-menu-btn" aria-haspopup="menu" title="Count-in and click volume" aria-label="Count-in and click volume" data-icon="chevron-down"></button>
+            </div>
+            <button class="chip-btn icon" id="practice-reset" title="Normal speed and key, no loop" aria-label="Reset practice settings" data-icon="rotate-ccw"></button>
           </div>
         </div>
 
@@ -157,34 +197,16 @@
         <section id="stems-section" hidden>
           <div class="section-head">
             <h2>Separated Stems</h2>
-            <button class="ghost small" id="select-all"><span data-icon="check"></span>Select All</button>
+            <div class="section-actions">
+              <button class="ghost small" id="mixes-btn" aria-haspopup="menu" title="Ready-made mixes: karaoke, instrumental, a cappella and more"><span data-icon="sliders-horizontal"></span>Mixes<span data-icon="chevron-down"></span></button>
+              <button class="ghost small" id="select-all"><span data-icon="check"></span>Select All</button>
+              <button class="primary small" id="open-export"><span data-icon="upload"></span><span id="open-export-label">Export</span></button>
+            </div>
           </div>
           <div class="card stems-card" id="stems"></div>
         </section>
 
-        <section id="export-panel" class="card export-panel" hidden>
-          <div class="export-copy">
-            <b>Export</b>
-            <div class="segmented" id="export-mode">
-              <button data-mode="stems" class="active">Selected stems</button>
-              <button data-mode="mix">One mix</button>
-            </div>
-          </div>
-          <div class="field"><span id="lbl-format">Format</span>
-            <div class="dropdown" id="export-format" data-options='[["wav","WAV"]]' aria-labelledby="lbl-format"></div>
-          </div>
-          <div class="field"><span id="lbl-rate">Sample Rate</span>
-            <div class="dropdown" id="export-rate" data-options='[["44100","44.1 kHz"],["48000","48 kHz"]]' aria-labelledby="lbl-rate"></div>
-          </div>
-          <div class="field"><span id="lbl-bits">Bit Depth</span>
-            <div class="dropdown" id="export-bits" data-options='[["16","16 bit"],["24","24 bit"]]' aria-labelledby="lbl-bits"></div>
-          </div>
-          <div class="field folder-field"><span>Output Folder</span>
-            <button class="folder-btn" id="export-folder" title="Choose a different folder"><span data-icon="folder"></span><em id="export-folder-label">Documents / Amanorsac Studio / Easy Stems</em><span data-icon="chevron-down"></span></button>
-          </div>
-          <button class="primary big" id="export-now"><span data-icon="upload"></span><span id="export-now-label">Export Stems</span></button>
-          <small class="export-summary" id="export-summary"></small>
-        </section>
+
       </section>
 
       <!-- ============================ Batch ============================ -->
@@ -206,6 +228,7 @@
             <div id="batch-empty" class="batch-empty">
               <span data-icon="layers"></span>
               <p>Drop songs here, or click Add songs. Then Start batch and go make a coffee.</p>
+              <div class="batch-plan" id="batch-plan" title="Change these in Settings"></div>
             </div>
             <div id="batch-list" class="batch-list"></div>
           </div>
@@ -247,6 +270,10 @@
             </div>
           </div>
           <div class="setting">
+            <div><b id="lbl-sformat">Format</b><small>WAV for a DAW, FLAC for the same sound at half the size, MP3 for a phone or a band mate.</small></div>
+            <div class="dropdown" id="settings-format" data-options='[["wav","WAV"],["flac","FLAC"],["mp3","MP3"]]' aria-labelledby="lbl-sformat"></div>
+          </div>
+          <div class="setting">
             <div><b id="lbl-srate">Sample rate</b><small>44.1 kHz matches what the models produce; 48 kHz for video work.</small></div>
             <div class="dropdown" id="settings-rate" data-options='[["44100","44.1 kHz"],["48000","48 kHz"]]' aria-labelledby="lbl-srate"></div>
           </div>
@@ -276,8 +303,8 @@
           </div>
         </div>
 
-        <div class="card settings-card">
-          <h3>Models</h3>
+        <details class="card settings-card models-card" id="models-card">
+          <summary><h3>Models</h3><span class="models-count" id="models-count"></span><span class="summary-chevron" data-icon="chevron-down"></span></summary>
           <div class="setting">
             <div><b>HT-Demucs (6 stems)</b><small>Meta's separation network. About 272 MB, downloaded once.</small></div>
             <div class="setting-ctl"><span class="status" id="model-demucs-status">—</span><button class="ghost small" id="model-demucs-get">Download</button></div>
@@ -303,7 +330,7 @@
             <div class="setting-ctl"><span class="status" id="model-kara-status">—</span><button class="ghost small" id="model-kara-get">Download</button></div>
           </div>
           <div class="bar thin" id="model-bar-wrap" hidden><i id="model-bar"></i></div>
-        </div>
+        </details>
 
         <div class="card settings-card">
           <h3>Storage</h3>
@@ -362,6 +389,8 @@
               <li><b>BS-RoFormer SW</b> — ByteDance's BS-RoFormer architecture, weights by the MVSep team (jarredou/BS-ROFO-SW-Fixed), ONNX export by elicwhite. MIT.</li>
               <li><b>Mel-Band RoFormer</b> vocals by Kimberley Jensen and karaoke by aufr33 &amp; viperx; model code by ZFTurbo and lucidrains. MIT.</li>
               <li><b>ONNX Runtime</b> — Microsoft. MIT.</li>
+              <li><b>Signalsmith Stretch</b> — Geraint Luff, Signalsmith Audio. MIT.</li>
+              <li><b>LAME</b> MP3 encoder, lamejs port — the LAME project, <a href="#" data-external="https://lame.sourceforge.io">lame.sourceforge.io</a>. LGPL 3.0; used unmodified, as its own file (vendor/lame.min.js), which can be replaced.</li>
               <li><b>Electron</b> — OpenJS Foundation. MIT.</li>
               <li><b>Lucide</b> icons — ISC.</li>
               <li><b>Inter</b> and <b>JetBrains Mono</b> typefaces — SIL Open Font License 1.1.</li>
@@ -378,6 +407,10 @@
           <p>The first run downloads the models (about 272 MB for Full, 53 MB for Quick, 53 MB for the vocal split; once each). Full separation takes a few minutes per song on the processor, Quick a fraction of that — a progress bar shows where it's at, and the song plays while it works. A song you've split before opens instantly from the library.</p>
           <h3>Getting just one part, or everything but one</h3>
           <p>Every stem has a switch. Turn off the ones you don't want and export as <b>one mix</b> to get, say, an instrumental with no lead vocal. Solo a stem and export to get it alone. Or export the <b>selected stems</b> as separate files for your DAW.</p>
+          <h3>Practising with a song</h3>
+          <p>Under the player: <b>Speed</b> slows the song down (or speeds it up) without changing its pitch, and <b>Key</b> moves it up or down a semitone at a time without changing its speed. Drag across the waveform to <b>loop</b> a section; keep the loops you use with the bookmark button. <b>Click</b> plays a metronome on the song's own beats, and <b>Count-in</b> gives you a bar of clicks before it starts. The song's key, tempo and chords are worked out from the stems once, on this computer; if the tempo reads double or half what you feel, use ½× or 2×. Everything you set is remembered for that song.</p>
+          <h3>Into your DAW</h3>
+          <p>Drag a stem by its coloured icon straight into a DAW or a folder. Or use Export for WAV, FLAC or MP3, with the practice speed and key applied if you like. The ⋯ menu on the vocal and bass rows saves their tune as a MIDI file.</p>
           <h3>When the split isn't clean</h3>
           <p>Separation is a best guess, not a master recording. Heavily layered vocals, distorted guitars and dense synths can bleed between stems — that's the state of the art, not a fault. Pads, organs and synths often land in Aux rather than Keys.</p>
           <h3>Credits</h3>
@@ -401,11 +434,56 @@
       </div>
     </div>
   </div>
+  <div id="export-dialog" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="export-title">
+    <div class="modal-card export-card">
+      <button class="modal-close" id="export-close" aria-label="Close" data-icon="x"></button>
+      <h2 id="export-title">Export</h2>
+      <p class="export-sub" id="export-sub"></p>
+      <div class="export-grid">
+        <div class="field wide"><span>What</span>
+          <div class="segmented" id="export-mode">
+            <button data-mode="stems" class="active">Each stem as its own file</button>
+            <button data-mode="mix">One mix of what's on</button>
+          </div>
+        </div>
+        <div class="field"><span id="lbl-format">Format</span>
+          <div class="dropdown" id="export-format" data-options='[["wav","WAV"],["flac","FLAC"],["mp3","MP3"]]' aria-labelledby="lbl-format"></div>
+        </div>
+        <div class="field" id="field-bits"><span id="lbl-bits">Bit depth</span>
+          <div class="dropdown" id="export-bits" data-options='[["16","16 bit"],["24","24 bit"]]' aria-labelledby="lbl-bits"></div>
+        </div>
+        <div class="field" id="field-kbps" hidden><span id="lbl-kbps">Quality</span>
+          <div class="dropdown" id="export-kbps" data-options='[["320","320 kbps"],["256","256 kbps"],["192","192 kbps"],["128","128 kbps"]]' aria-labelledby="lbl-kbps"></div>
+        </div>
+        <div class="field"><span id="lbl-rate">Sample rate</span>
+          <div class="dropdown" id="export-rate" data-options='[["44100","44.1 kHz"],["48000","48 kHz"]]' aria-labelledby="lbl-rate"></div>
+        </div>
+        <div class="field wide" id="export-practice" hidden><span>Practice</span>
+          <label class="check" id="export-apply-wrap"><button class="switch" id="export-apply" role="switch" aria-checked="false"></button><span id="export-apply-label">Apply the speed and key</span></label>
+          <label class="check" id="export-loop-wrap"><button class="switch" id="export-loop" role="switch" aria-checked="false"></button><span id="export-loop-label">Only the loop</span></label>
+        </div>
+        <div class="field wide"><span>Saved to</span>
+          <div class="folder-path" id="export-folder-path" title=""></div>
+          <div class="folder-actions">
+            <button class="ghost small" id="export-folder"><span data-icon="folder"></span>Change…</button>
+            <button class="ghost small" id="export-folder-open"><span data-icon="folder-open"></span>Open folder</button>
+            <button class="ghost small" id="export-folder-default" hidden>Use the default</button>
+          </div>
+        </div>
+      </div>
+      <div class="export-foot">
+        <small class="export-summary" id="export-summary"></small>
+        <button class="primary" id="export-now"><span data-icon="upload"></span><span id="export-now-label">Export</span></button>
+      </div>
+    </div>
+  </div>
   <div id="toast" class="toast" hidden></div>
   <div id="menu" class="menu" hidden></div>
 
   <script src="icons.js"></script>
+  <script src="vendor/SignalsmithStretch.js"></script>
   <script src="audio-core.js"></script>
+  <script src="analysis-core.js"></script>
   <script src="player.js"></script>
   <script src="app.js"></script>
 </body>

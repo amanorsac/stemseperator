@@ -33,14 +33,17 @@ function stemOrder(mode, split) {
     ? ['drums', 'bass', 'guitar', 'piano', 'lead_vocals', 'backing_vocals', 'other']
     : ['drums', 'bass', 'guitar', 'piano', 'vocals', 'other'];
 }
-const WAVE_BUCKETS = 240;
-const SONG_BUCKETS = 800;
+const WAVE_BUCKETS = 1200;
+const SONG_BUCKETS = 2400;
 
 /* ------------------------------------------------------------------ *
  * Settings, kept in the page's own storage
  * ------------------------------------------------------------------ */
 
-const DEFAULT_SETTINGS = { sampleRate: 44100, bitDepth: 16, outputFolder: '', splitVocals: true, exportMode: 'stems', gpu: false, mode: 'full', hd: false };
+const DEFAULT_SETTINGS = {
+  sampleRate: 44100, bitDepth: 16, format: 'wav', kbps: 320, outputFolder: '', splitVocals: true, exportMode: 'stems',
+  gpu: false, mode: 'full', hd: false, countIn: false, metronomeLevel: 0.7,
+};
 const settings = { ...DEFAULT_SETTINGS };
 try { Object.assign(settings, JSON.parse(localStorage.getItem('easy-stems.settings') || '{}')); } catch { /* defaults */ }
 // An earlier build had HD as a third mode; it is a quality switch now.
@@ -64,7 +67,7 @@ const state = {
   view: 'song',
   /** The open song, or null. */
   song: null,
-  /** [{ key, label, color, icon, on, gain (dB), buffer, peaks, songPeaks }] */
+  /** [{ key, label, color, icon, on, gain (dB), buffer, wave, songWave }] — waves are { peak, rms } per bucket. */
   stems: [],
   /** A stem heard alone without touching the switches, or null. */
   audition: null,
@@ -76,6 +79,12 @@ const state = {
   batchRunning: false,
   models: { modelReady: false, karaokeReady: false },
   contentFolder: '',
+  /** Tempo, beats, key and chords for the open song, once worked out. */
+  analysis: null,
+  /** How the beat is counted against what was detected: ½, 1 or 2. */
+  bpmFactor: 1,
+  /** Loops kept for the open song: [{ id, name, a, b }]. */
+  loops: [],
   /** From the main process: licensed or not, and how much trial is left. */
   license: { licensed: false, hasKey: false, keyTail: '', trial: { limit: 5, used: 0, remaining: 5 }, needsConnection: false },
 };
@@ -100,6 +109,62 @@ function audioJob(type, payload, transfer = []) {
   return new Promise((resolve, reject) => {
     audioJobs.set(audioJobId, { resolve, reject });
     audioWorker.postMessage({ id: audioJobId, type, ...payload }, transfer);
+  });
+}
+
+/**
+ * Encoding a stem is the slow part of an export, MP3 especially, and each
+ * stem is its own job: a few workers take them side by side, one per spare
+ * processor core, made the first time they are needed.
+ */
+const encodePool = { workers: [], busy: new Set(), queue: [], jobs: new Map(), id: 0 };
+function encodeJob(payload, transfer) {
+  if (!encodePool.workers.length) {
+    const count = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1));
+    for (let i = 0; i < count; i += 1) {
+      const worker = new Worker('audio-worker.js');
+      worker.onmessage = ({ data }) => {
+        const job = encodePool.jobs.get(data.id);
+        encodePool.jobs.delete(data.id);
+        encodePool.busy.delete(worker);
+        if (job) { if (data.error) job.reject(new Error(data.error)); else job.resolve(data.result); }
+        pumpEncodes();
+      };
+      encodePool.workers.push(worker);
+    }
+  }
+  return new Promise((resolve, reject) => {
+    encodePool.queue.push({ payload, transfer, resolve, reject });
+    pumpEncodes();
+  });
+}
+function pumpEncodes() {
+  for (const worker of encodePool.workers) {
+    if (!encodePool.queue.length) return;
+    if (encodePool.busy.has(worker)) continue;
+    const { payload, transfer, resolve, reject } = encodePool.queue.shift();
+    encodePool.id += 1;
+    encodePool.jobs.set(encodePool.id, { resolve, reject });
+    encodePool.busy.add(worker);
+    worker.postMessage({ id: encodePool.id, type: 'encode', ...payload }, transfer);
+  }
+}
+
+/** Listening (tempo, key, chords, MIDI) has its own worker, so it never holds up playback or export. */
+const analysisJobs = new Map();
+let analysisJobId = 0;
+const analysisWorker = new Worker('analysis-worker.js');
+analysisWorker.onmessage = ({ data }) => {
+  const job = analysisJobs.get(data.id);
+  if (!job) return;
+  analysisJobs.delete(data.id);
+  if (data.error) job.reject(new Error(data.error)); else job.resolve(data.result);
+};
+function analysisJob(type, payload, transfer = []) {
+  analysisJobId += 1;
+  return new Promise((resolve, reject) => {
+    analysisJobs.set(analysisJobId, { resolve, reject });
+    analysisWorker.postMessage({ id: analysisJobId, type, ...payload }, transfer);
   });
 }
 
@@ -205,13 +270,13 @@ function timeLeft(working) {
 
 function showPage(name) {
   if (name === 'export') {
-    // Export lives on the song's page; the nav item just takes you to it.
-    showPage('split');
+    // Export belongs to the open song: the nav item opens its export window.
     if (state.song && state.stems.length) {
+      showPage('split');
       if (state.view === 'home') backToSong();
-      el('export-panel').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      openExport();
     } else {
-      toast('Open and separate a song first, then Export is at the bottom of its page.');
+      toast('Open and separate a song first; then Export sends its stems wherever you like.');
     }
     return;
   }
@@ -241,7 +306,7 @@ async function openFile(file) {
       path: bridge?.pathOf ? bridge.pathOf(file) : '',
       duration: decoded.duration,
       coverUrl: cover ? URL.createObjectURL(cover) : '',
-      peaks: peaksOfStereo(decoded.getChannelData(0), decoded.getChannelData(1 % decoded.numberOfChannels), SONG_BUCKETS),
+      wave: levelsOfStereo(decoded.getChannelData(0), decoded.getChannelData(1 % decoded.numberOfChannels), SONG_BUCKETS),
       songId: '',
       split: false,
       mode: engineMode(),
@@ -260,6 +325,13 @@ async function openFile(file) {
 
 function closeSong(refresh = true) {
   player.unload();
+  state.analysis = null;
+  state.bpmFactor = 1;
+  state.loops = [];
+  state.restoredFor = '';
+  state.analysedFor = '';
+  renderPractice();
+  renderAnalysis();
   if (state.song?.coverUrl) URL.revokeObjectURL(state.song.coverUrl);
   state.song = null;
   state.stems = [];
@@ -427,22 +499,37 @@ async function loadStems(id, split, mode) {
   const tier = isHd(mode) ? 'hd' : 'standard';
   const stems = await Promise.all(order.map(async key => {
     const bytes = await bridge.stemRead(id, key, tier);
-    const { left, right, peaks, songPeaks } = await audioJob('decode', { bytes, waveBuckets: WAVE_BUCKETS, songBuckets: SONG_BUCKETS }, [bytes]);
-    return { key, ...STEM_DEFS[key], on: true, gain: 0, buffer: toAudioBuffer([left, right]), peaks, songPeaks };
+    const { left, right, wave, songWave, level } = await audioJob('decode', { bytes, waveBuckets: WAVE_BUCKETS, songBuckets: SONG_BUCKETS }, [bytes]);
+    return { key, ...STEM_DEFS[key], on: true, gain: 0, buffer: toAudioBuffer([left, right]), wave, songWave, level };
   }));
   state.stems = stems;
+  markQuiet();
   state.audition = null;
   // The original song has done its job; the stems are what plays now.
   if (state.song) state.song.buffer = null;
+  restoreSongState();
   buildStems();
   remix(true);
+  void startAnalysis();
+}
+
+/**
+ * A stem with next to nothing in it — the guitar of a song with no guitar —
+ * is marked, so it reads as empty rather than as a fault.
+ */
+function markQuiet() {
+  const loudest = Math.max(...state.stems.map(stem => stem.level?.rmsDb ?? -120));
+  state.stems.forEach(stem => {
+    const rmsDb = stem.level?.rmsDb ?? 0;
+    stem.quiet = rmsDb < -50 || rmsDb < loudest - 32;
+  });
 }
 
 /** One stem read from the cache into the mixer's shape. */
 async function readStem(id, key, { on = true, gain = 0, tier = 'standard' } = {}) {
   const bytes = await bridge.stemRead(id, key, tier);
-  const { left, right, peaks, songPeaks } = await audioJob('decode', { bytes, waveBuckets: WAVE_BUCKETS, songBuckets: SONG_BUCKETS }, [bytes]);
-  return { key, ...STEM_DEFS[key], on, gain, buffer: toAudioBuffer([left, right]), peaks, songPeaks };
+  const { left, right, wave, songWave, level } = await audioJob('decode', { bytes, waveBuckets: WAVE_BUCKETS, songBuckets: SONG_BUCKETS }, [bytes]);
+  return { key, ...STEM_DEFS[key], on, gain, buffer: toAudioBuffer([left, right]), wave, songWave, level };
 }
 
 /**
@@ -457,7 +544,14 @@ async function swapInVocalParts(id) {
   const parts = await Promise.all(['lead_vocals', 'backing_vocals'].map(key => readStem(id, key, { on: vocals.on, gain: vocals.gain, tier })));
   if (state.stems[at] !== vocals) return; // the song changed under us
   state.stems.splice(at, 1, ...parts);
+  markQuiet();
   if (state.audition === 'vocals') state.audition = 'lead_vocals';
+  // What was remembered for the lead and backing rows applies now they exist.
+  const memory = songMemory(state.song?.songId);
+  parts.forEach(stem => {
+    if (memory.on && stem.key in memory.on) stem.on = memory.on[stem.key];
+    if (memory.gain && stem.key in memory.gain) stem.gain = memory.gain[stem.key];
+  });
   buildStems();
   remix(true);
 }
@@ -502,14 +596,20 @@ function remix(fresh = false) {
     player.setGains(Object.fromEntries(state.stems.map(stem => [stem.key, liveGain(stem)])));
   }
   if (state.song) {
-    // The song's waveform follows the mix: each stem's peaks at its level.
-    const peaks = new Float32Array(SONG_BUCKETS);
+    // The song's waveform follows the mix: each stem at its level. Peaks add;
+    // the body adds as power, the way unrelated instruments do.
+    const peak = new Float32Array(SONG_BUCKETS);
+    const rms = new Float32Array(SONG_BUCKETS);
     state.stems.forEach(stem => {
       const gain = liveGain(stem);
       if (!gain) return;
-      for (let i = 0; i < SONG_BUCKETS; i += 1) peaks[i] += stem.songPeaks[i] * gain;
+      for (let i = 0; i < SONG_BUCKETS; i += 1) {
+        peak[i] += stem.songWave.peak[i] * gain;
+        rms[i] += (stem.songWave.rms[i] * gain) ** 2;
+      }
     });
-    state.song.peaks = peaks;
+    for (let i = 0; i < SONG_BUCKETS; i += 1) rms[i] = Math.sqrt(rms[i]);
+    state.song.wave = { peak, rms };
     drawSongWave();
   }
 }
@@ -519,6 +619,7 @@ function toggleStem(key) {
   stem.on = !stem.on;
   updateStems();
   remix();
+  saveSongState();
 }
 
 function soloStem(key) {
@@ -526,6 +627,7 @@ function soloStem(key) {
   state.stems.forEach(stem => { stem.on = alone ? true : stem.key === key; });
   updateStems();
   remix();
+  saveSongState();
 }
 
 function auditionStem(key) {
@@ -541,7 +643,7 @@ function setGain(key, db, commit) {
   if (row) row.querySelector('.gain-label').textContent = `${db > 0 ? '+' : ''}${db.toFixed(1)} dB`;
   // Heard as the slider moves; the waveform only redrawn when it's let go.
   player.setTrackGain(key, liveGain(stem));
-  if (commit) remix();
+  if (commit) { remix(); saveSongState(); }
 }
 
 /* ------------------------------------------------------------------ *
@@ -568,36 +670,97 @@ async function resolveOutputFolder(songName) {
   return `${root}/${songName}`;
 }
 
-/** Encode float stereo at the chosen rate and depth, in the worker. */
+/** The file ending for the chosen format. */
+const formatExt = () => (['wav', 'flac', 'mp3'].includes(settings.format) ? settings.format : 'wav');
+
+/** "WAV 44.1 kHz, 24-bit", "MP3 320 kbps": what a file will be. */
+function formatWords() {
+  const rate = settings.sampleRate === 48000 ? '48' : '44.1';
+  if (formatExt() === 'mp3') return `MP3 ${settings.kbps} kbps, ${rate} kHz`;
+  return `${formatExt().toUpperCase()} ${rate} kHz, ${settings.bitDepth}-bit`;
+}
+
+/** Encode float stereo at the chosen format, rate and depth, on the encoding workers. */
 async function encodeAt(channels) {
   let [left, right] = channels;
   if (settings.sampleRate !== RATE) {
     [left, right] = channelsOf(await resample(toAudioBuffer(channels), settings.sampleRate));
   }
-  return audioJob('encode', { left, right, rate: settings.sampleRate, bits: settings.bitDepth }, [left.buffer, right.buffer]);
+  return encodeJob({ format: formatExt(), left, right, rate: settings.sampleRate, bits: settings.bitDepth, kbps: settings.kbps }, [left.buffer, right.buffer]);
 }
 
-async function exportNow(overrideMode, only) {
+/** What the export window says about practice: speed and key applied, a loop only. */
+const exportChoices = { applyPractice: false, loopOnly: false };
+function practiceForExport() {
+  const changed = player.rate !== 1 || player.semitones !== 0;
+  const loop = player.loop.b - player.loop.a > 0.05 ? player.loop : null;
+  return {
+    rate: exportChoices.applyPractice && changed ? player.rate : 1,
+    semitones: exportChoices.applyPractice && changed ? player.semitones : 0,
+    loop: exportChoices.loopOnly && loop ? { a: loop.a, b: loop.b } : null,
+  };
+}
+
+/** A note for a file name: " (80%, +2)", " (1:02-1:30)". */
+function practiceSuffix(practice) {
+  const parts = [];
+  if (practice.rate !== 1) parts.push(`${Math.round(practice.rate * 100)}%`);
+  if (practice.semitones) parts.push(`${practice.semitones > 0 ? '+' : ''}${practice.semitones}`);
+  // Colons aren't allowed in Windows file names: 1:02 is written 1m02s.
+  const stamp = t => formatTime(t).replace(':', 'm') + 's';
+  if (practice.loop) parts.push(`${stamp(practice.loop.a)}-${stamp(practice.loop.b)}`);
+  return parts.length ? ` (${parts.join(', ')})` : '';
+}
+
+/** Stems mixed at their levels, practised as asked: speed, key, a stretch of the song. */
+async function renderExportAudio(stems, practice) {
+  if (practice.rate === 1 && !practice.semitones && !practice.loop) return mixOf(stems);
+  return renderPracticeAudio(stems.map(stem => ({ buffer: stem.buffer, gain: dbToGain(stem.gain) })), {
+    rate: practice.rate, semitones: practice.semitones, from: practice.loop?.a ?? 0, to: practice.loop?.b ?? null,
+  });
+}
+
+/**
+ * @param overrideMode 'stems' or 'mix'; the export window's choice when left out
+ * @param only a stem key: that stem alone ('stems'), or everything but it ('mix')
+ * @param preset a ready-made mix to export as one file: { label, stems }
+ */
+async function exportNow(overrideMode, only, preset = null) {
   if (!state.song || !state.stems.length) return;
-  const mode = overrideMode || settings.exportMode;
+  const mode = preset ? 'mix' : overrideMode || settings.exportMode;
   const name = state.song.name;
+  const ext = formatExt();
+  const practice = practiceForExport();
+  const suffix = practiceSuffix(practice);
   const files = [];
+  closeExport();
   setWorking({ label: 'Exporting…', sub: 'Writing the files.', progress: 0, cancellable: false });
   try {
     const folder = await resolveOutputFolder(name);
     if (mode === 'stems') {
       const chosen = only ? state.stems.filter(stem => stem.key === only) : state.stems.filter(stem => stem.on);
       if (!chosen.length) throw new Error('Switch on at least one stem to export.');
-      for (let i = 0; i < chosen.length; i += 1) {
-        const stem = chosen[i];
-        files.push({ name: `${name} - ${stem.file || stem.label}.wav`, bytes: await encodeAt(await mixOf([stem])) });
-        setWorking({ label: 'Exporting…', sub: stem.label, progress: (i + 1) / chosen.length, cancellable: false });
+      let done = 0;
+      // Rendered one after another (each holds a whole song in memory), encoded side by side.
+      const encodes = [];
+      for (const stem of chosen) {
+        setWorking({ label: 'Exporting…', sub: `${stem.label}: rendering`, progress: done / chosen.length, cancellable: false });
+        const channels = await renderExportAudio([stem], practice);
+        encodes.push(encodeAt(channels).then(bytes => {
+          done += 1;
+          setWorking({ label: 'Exporting…', sub: `${stem.label}: saved as ${ext.toUpperCase()}`, progress: done / chosen.length, cancellable: false });
+          files.push({ name: `${name} - ${stem.file || stem.label}${suffix}.${ext}`, bytes });
+        }));
       }
+      await Promise.all(encodes);
     } else {
-      const stems = only ? state.stems.map(stem => ({ ...stem, on: stem.key !== only })) : state.stems;
+      const stems = preset ? preset.stems : only ? state.stems.map(stem => ({ ...stem, on: stem.key !== only })) : state.stems;
       const on = stems.filter(stem => stem.on);
       if (!on.length) throw new Error('Switch on at least one stem to export a mix.');
-      files.push({ name: `${name} - ${mixLabel(stems)}.wav`, bytes: await encodeAt(await mixOf(on)) });
+      setWorking({ label: 'Exporting…', sub: 'Mixing', progress: 0.2, cancellable: false });
+      const channels = await renderExportAudio(on, practice);
+      setWorking({ label: 'Exporting…', sub: `Encoding ${ext.toUpperCase()}`, progress: 0.6, cancellable: false });
+      files.push({ name: `${name} - ${preset ? preset.label : mixLabel(stems)}${suffix}.${ext}`, bytes: await encodeAt(channels) });
     }
     const written = await bridge.writeFiles(folder, files);
     setWorking(null);
@@ -615,12 +778,72 @@ async function downloadStem(key) {
   if (!stem || !state.song) return;
   try {
     const bytes = await encodeAt(await mixOf([stem]));
-    await bridge.saveStem(bytes, `${state.song.name} - ${stem.file || stem.label}.wav`);
+    await bridge.saveStem(bytes, `${state.song.name} - ${stem.file || stem.label}.${formatExt()}`);
   } catch (error) {
     toast(cleanError(error) || 'That stem could not be saved.', true);
   }
 }
 
+/** A vocal's tune or a bass line as a MIDI file, wherever the person chooses. */
+async function exportMidi(key) {
+  const stem = state.stems.find(item => item.key === key);
+  if (!stem || !state.song) return;
+  const kind = key === 'bass' ? 'bass' : 'melody';
+  toast(kind === 'bass' ? 'Reading the bass line…' : 'Reading the melody…');
+  try {
+    const mono = downmix(stem.buffer.getChannelData(0), stem.buffer.getChannelData(1), 4);
+    const bpm = currentBpm() || 120;
+    const { count, bytes } = await analysisJob('midi', { mono, kind, bpm, name: `${state.song.name} - ${stem.label}` }, [mono.buffer]);
+    if (!count) { toast(`No clear notes found in ${stem.label}.`, true); return; }
+    const saved = await bridge.saveStem(bytes, `${state.song.name} - ${stem.label}.mid`);
+    if (saved) toast(`Saved ${count} notes as MIDI.`);
+  } catch (error) {
+    toast(cleanError(error) || 'The MIDI could not be made.', true);
+  }
+}
+
+/** The stem being dragged out of the window, so a drop back onto the app can be told apart from a new song. */
+let stemDrag = null;
+
+/** Drag a stem's icon out of the window: the operating system takes the WAV from there. */
+function dragStem(key, event) {
+  event.preventDefault();
+  const stem = state.stems.find(item => item.key === key);
+  if (!stem || !state.song?.songId || !bridge?.dragStem) return;
+  const name = `${state.song.name} - ${stem.file || stem.label}.wav`;
+  stemDrag = { name: name.replace(/[\\/:*?"<>|]/g, '_'), at: Date.now() };
+  bridge.dragStem(state.song.songId, key, isHd(state.song.mode) ? 'hd' : 'standard', name);
+}
+
+/** True for a stem this app just handed out by dragging: its copy lives in the "Easy Stems drag" temp folder. */
+function ownStemFile(file) {
+  const where = bridge?.pathOf ? bridge.pathOf(file) : '';
+  if (/[\\/]Easy Stems drag[\\/][^\\/]*$/i.test(where)) return true;
+  return !!stemDrag && Date.now() - stemDrag.at < 10 * 60 * 1000 && file.name === stemDrag.name;
+}
+
+/** Dropped files, less any stem dragged out of this app and dropped straight back. */
+function droppedFiles(files) {
+  return [...(files || [])].filter(file => !ownStemFile(file));
+}
+
+/* ------------------------------------------------------------------ *
+ * The export window
+ * ------------------------------------------------------------------ */
+
+function openExport() {
+  if (!state.song || !state.stems.length) return;
+  const changed = player.rate !== 1 || player.semitones !== 0;
+  const hasLoop = player.loop.b - player.loop.a > 0.05;
+  exportChoices.applyPractice = exportChoices.applyPractice && changed;
+  exportChoices.loopOnly = exportChoices.loopOnly && hasLoop;
+  el('export-dialog').hidden = false;
+  renderExport();
+  el('export-now').focus();
+}
+function closeExport() { el('export-dialog').hidden = true; }
+
+const folderShown = () => settings.outputFolder || state.contentFolder || 'Documents / Amanorsac Studio / Easy Stems';
 /* ------------------------------------------------------------------ *
  * Batch
  * ------------------------------------------------------------------ */
@@ -663,7 +886,7 @@ async function runBatch() {
       for (const key of order) {
         const raw = await bridge.stemRead(id, key, isHd(mode) ? 'hd' : 'standard');
         const { left, right } = await audioJob('decode', { bytes: raw, waveBuckets: 1, songBuckets: 1 }, [raw]);
-        files.push({ name: `${item.name} - ${STEM_DEFS[key].file || STEM_DEFS[key].label}.wav`, bytes: await encodeAt([left, right]) });
+        files.push({ name: `${item.name} - ${STEM_DEFS[key].file || STEM_DEFS[key].label}.${formatExt()}`, bytes: await encodeAt([left, right]) });
       }
       await bridge.writeFiles(folder, files);
       void bridge.librarySave?.({ id, name: item.name, duration: decoded.duration, split, mode });
@@ -705,7 +928,7 @@ async function openFromLibrary(entry) {
     const mode = cached.hd ? 'hd' : cached.complete ? 'full' : cached.hdQuick ? 'quickhd' : 'quick';
     let split = isHd(mode) ? cached.hdVocalsSplit : cached.vocalsSplit;
     state.song = {
-      name: entry.name, path: '', duration: entry.duration, coverUrl: '', peaks: new Float32Array(SONG_BUCKETS),
+      name: entry.name, path: '', duration: entry.duration, coverUrl: '', wave: { peak: new Float32Array(SONG_BUCKETS), rms: new Float32Array(SONG_BUCKETS) },
       songId: entry.id, split, mode, buffer: null,
     };
     renderSong();
@@ -777,7 +1000,6 @@ function backToSong() {
 function renderStemsVisibility() {
   const show = state.stems.length > 0 && state.view === 'song';
   el('stems-section').hidden = !show;
-  el('export-panel').hidden = !show;
 }
 
 function renderSong() {
@@ -804,7 +1026,7 @@ function renderSong() {
 function drawSongWave() {
   const canvas = el('song-wave');
   if (!state.song || !canvas.clientWidth) return;
-  drawWave(canvas, state.song.peaks, 'rgba(148,163,184,.75)', { gap: 1 });
+  drawSongShape(canvas, el('song-wave-played'), state.song.wave);
 }
 
 /**
@@ -829,12 +1051,12 @@ function buildStems() {
   holder.innerHTML = state.stems.map(stem => {
     const soloed = state.stems.every(item => item.on === (item.key === stem.key));
     return `
-      <div class="stem-row ${stem.on ? '' : 'off'}" data-stem="${stem.key}" style="--c:${stem.color}">
-        <div class="stem-icon" data-icon="${stem.icon}"></div>
+      <div class="stem-row ${stem.on ? '' : 'off'} ${stem.quiet ? 'quiet' : ''}" data-stem="${stem.key}" style="--c:${stem.color}">
+        <div class="stem-icon" data-icon="${stem.icon}" draggable="true" title="Drag ${stem.label} into your DAW or a folder"></div>
         <button class="stem-chevron" data-action="more" aria-label="More for ${stem.label}" data-icon="chevron-right"></button>
         <button class="switch ${stem.on ? 'on' : ''}" data-action="toggle" role="switch" aria-checked="${stem.on}" aria-label="${stem.label} in the mix"></button>
-        <span class="stem-name">${stem.label}</span>
-        <div class="stem-wave"><canvas></canvas></div>
+        <span class="stem-name"><span class="label">${stem.label}</span></span>
+        <div class="stem-wave"><canvas></canvas><canvas class="wave-played"></canvas>${stem.quiet ? '<span class="quiet-tag" title="Next to nothing of this instrument was found in this song">Nearly silent</span>' : ''}</div>
         <span class="stem-divider"></span>
         <input class="gain" type="range" min="-24" max="12" step="0.5" value="${stem.gain}" aria-label="${stem.label} level" style="--fill:${((stem.gain + 24) / 36 * 100).toFixed(1)}%">
         <span class="gain-label">${stem.gain > 0 ? '+' : ''}${stem.gain.toFixed(1)} dB</span>
@@ -854,6 +1076,7 @@ function buildStems() {
   holder.querySelectorAll('.stem-row').forEach(row => {
     const key = row.dataset.stem;
     row.querySelector('[data-action="toggle"]').addEventListener('click', () => toggleStem(key));
+    row.querySelector('.stem-icon').addEventListener('dragstart', event => dragStem(key, event));
     row.querySelector('[data-action="solo"]').addEventListener('click', () => soloStem(key));
     row.querySelector('[data-action="audition"]').addEventListener('click', () => auditionStem(key));
     row.querySelector('[data-action="more"]').addEventListener('click', () => {
@@ -877,9 +1100,14 @@ function buildStems() {
 }
 
 function drawStemWaves() {
+  // One scale for every stem, so a quiet stem looks quiet next to the drums.
+  let top = 0;
+  for (const stem of state.stems) for (const v of stem.wave?.peak || []) if (v > top) top = v;
   el('stems').querySelectorAll('.stem-row').forEach(row => {
     const stem = state.stems.find(item => item.key === row.dataset.stem);
-    if (stem) drawWave(row.querySelector('canvas'), stem.peaks, getComputedStyle(row).getPropertyValue('--c').trim() || '#fff');
+    if (!stem) return;
+    const [base, played] = row.querySelectorAll('.stem-wave canvas');
+    drawStemBars(base, played, stem.wave, top, getComputedStyle(row).getPropertyValue('--c').trim() || '#fff');
   });
 }
 
@@ -914,6 +1142,8 @@ function openMenu(anchor, key) {
     <button data-do="download">${icon('download', 16)}Save this stem…</button>
     <button data-do="only">${icon('upload', 16)}Export only ${stem.label}</button>
     <button data-do="without">${icon('scissors', 16)}Export everything but ${stem.label}</button>
+    ${['vocals', 'lead_vocals', 'backing_vocals'].includes(key) ? `<button data-do="midi">${icon('file-music', 16)}Save the melody as MIDI…</button>` : ''}
+    ${key === 'bass' ? `<button data-do="midi">${icon('file-music', 16)}Save the bass line as MIDI…</button>` : ''}
     <button data-do="reset">${icon('refresh-cw', 16)}Reset level to 0 dB</button>`;
   const rect = anchor.getBoundingClientRect();
   menu.hidden = false;
@@ -923,6 +1153,8 @@ function openMenu(anchor, key) {
   menu.querySelector('[data-do="only"]').onclick = () => { closeMenu(); void exportNow('stems', key); };
   menu.querySelector('[data-do="without"]').onclick = () => { closeMenu(); void exportNow('mix', key); };
   menu.querySelector('[data-do="reset"]').onclick = () => { closeMenu(); setGain(key, 0, true); updateStems(); };
+  const midi = menu.querySelector('[data-do="midi"]');
+  if (midi) midi.onclick = () => { closeMenu(); void exportMidi(key); };
   window.setTimeout(() => document.addEventListener('click', closeMenu, { once: true }), 0);
 }
 function closeMenu() { el('menu').hidden = true; }
@@ -930,18 +1162,51 @@ function closeMenu() { el('menu').hidden = true; }
 function renderExport() {
   dropdowns['export-rate']?.set(settings.sampleRate);
   dropdowns['export-bits']?.set(settings.bitDepth);
-  el('export-folder-label').textContent = settings.outputFolder || state.contentFolder || 'Documents / Amanorsac Studio / Easy Stems';
+  dropdowns['export-format']?.set(formatExt());
+  dropdowns['export-kbps']?.set(settings.kbps);
+  dropdowns['settings-format']?.set(formatExt());
+  const mp3 = formatExt() === 'mp3';
+  el('field-bits').hidden = mp3;
+  el('field-kbps').hidden = !mp3;
+  el('export-folder-path').textContent = folderShown();
+  el('export-folder-path').title = folderShown();
+  el('export-folder-default').hidden = !settings.outputFolder;
   el('export-mode').querySelectorAll('button').forEach(button => button.classList.toggle('active', button.dataset.mode === settings.exportMode));
   const on = state.stems.filter(stem => stem.on).length;
   el('export-now-label').textContent = settings.exportMode === 'stems'
-    ? `Export ${on} Stem${on === 1 ? '' : 's'}`
-    : `Export: ${mixLabel(state.stems)}`;
+    ? `Export ${on} stem${on === 1 ? '' : 's'}`
+    : 'Export the mix';
   el('export-now').disabled = on === 0;
-  const what = settings.exportMode === 'stems' ? `${on} file${on === 1 ? '' : 's'}` : 'one file';
-  el('export-summary').textContent = state.stems.length
-    ? `${what} · WAV ${settings.sampleRate === 48000 ? '48' : '44.1'} kHz, ${settings.bitDepth}-bit · ${settings.outputFolder || state.contentFolder || 'Documents / Amanorsac Studio / Easy Stems'}`
-    : '';
-  el('batch-folder-label').textContent = settings.outputFolder || state.contentFolder || 'Documents / Amanorsac Studio / Easy Stems';
+  el('open-export-label').textContent = 'Export';
+  // Practice: offered only when there is something to apply.
+  const changed = player.rate !== 1 || player.semitones !== 0;
+  const hasLoop = player.loop.b - player.loop.a > 0.05;
+  el('export-practice').hidden = !changed && !hasLoop;
+  el('export-apply-wrap').hidden = !changed;
+  el('export-loop-wrap').hidden = !hasLoop;
+  const shift = player.semitones ? `, ${player.semitones > 0 ? '+' : ''}${player.semitones} semitone${Math.abs(player.semitones) === 1 ? '' : 's'}` : '';
+  el('export-apply-label').textContent = `Apply the practice speed and key (${Math.round(player.rate * 100)}%${shift})`;
+  el('export-loop-label').textContent = `Only the loop (${formatTime(player.loop.a)} to ${formatTime(player.loop.b)})`;
+  el('export-apply').classList.toggle('on', exportChoices.applyPractice);
+  el('export-apply').setAttribute('aria-checked', String(exportChoices.applyPractice));
+  el('export-loop').classList.toggle('on', exportChoices.loopOnly);
+  el('export-loop').setAttribute('aria-checked', String(exportChoices.loopOnly));
+  const what = settings.exportMode === 'stems'
+    ? `${on} file${on === 1 ? '' : 's'}, one per stem that's switched on`
+    : `one file: ${mixLabel(state.stems)}`;
+  el('export-summary').textContent = state.stems.length ? `${what} · ${formatWords()}` : '';
+  el('export-sub').textContent = state.song ? state.song.name : '';
+  el('batch-folder-label').textContent = folderShown();
+  renderBatchPlan();
+}
+
+/** The batch page says what a run will do, before anything is added. */
+function renderBatchPlan() {
+  const plan = el('batch-plan');
+  if (!plan) return;
+  const mode = settings.mode === 'quick' ? 'Quick: vocals + instrumental' : 'Full: six instruments';
+  const items = [mode, settings.hd ? 'HD quality' : '', settings.splitVocals ? 'Lead + backing vocals split' : '', formatWords()].filter(Boolean);
+  plan.innerHTML = items.map(item => `<span>${item}</span>`).join('');
 }
 
 function renderLibrary() {
@@ -989,7 +1254,9 @@ function renderBatch() {
 
 async function renderSettings() {
   void refreshLicense();
-  el('settings-folder-label').textContent = settings.outputFolder || state.contentFolder || 'Documents / Amanorsac Studio / Easy Stems';
+  el('settings-folder-label').textContent = folderShown();
+  el('settings-folder-reset').hidden = !settings.outputFolder;
+  dropdowns['settings-format']?.set(formatExt());
   dropdowns['settings-rate']?.set(settings.sampleRate);
   dropdowns['settings-bits']?.set(settings.bitDepth);
   el('settings-split').classList.toggle('on', settings.splitVocals);
@@ -1021,6 +1288,8 @@ async function renderSettings() {
     el('model-demucs-get').hidden = status.modelReady;
     el('model-kara-get').hidden = status.karaokeReady;
     el('model-quick-get').hidden = status.quickReady;
+    const ready = [status.modelReady, status.karaokeReady, status.quickReady, status.hdReady, status.hdVocalsReady, status.hdKaraokeReady].filter(Boolean).length;
+    el('models-count').textContent = `${ready} of 6 downloaded`;
     const size = await bridge.stemCacheSize();
     el('cache-size').textContent = size > 0
       ? `${(size / 1024 / 1024).toFixed(0)} MB of separated songs, kept so they open instantly.`
@@ -1126,6 +1395,490 @@ async function deactivateNow() {
 }
 
 /* ------------------------------------------------------------------ *
+ * Remembering a song: its mix, its practice settings, its loops and what
+ * was heard in it, kept on this computer under the song's fingerprint.
+ * ------------------------------------------------------------------ */
+const MEMORY_PREFIX = 'easy-stems.song.';
+const MEMORY_INDEX = 'easy-stems.songs';
+
+function songMemory(id) {
+  if (!id) return {};
+  try { return JSON.parse(localStorage.getItem(MEMORY_PREFIX + id) || '{}'); } catch { return {}; }
+}
+
+function writeSongMemory(id, patch) {
+  if (!id) return;
+  try {
+    const next = { ...songMemory(id), ...patch, v: 1 };
+    localStorage.setItem(MEMORY_PREFIX + id, JSON.stringify(next));
+    // The most recent few hundred songs are kept; the oldest go first.
+    let index = [];
+    try { index = JSON.parse(localStorage.getItem(MEMORY_INDEX) || '[]'); } catch { index = []; }
+    index = [id, ...index.filter(item => item !== id)];
+    index.slice(300).forEach(old => localStorage.removeItem(MEMORY_PREFIX + old));
+    localStorage.setItem(MEMORY_INDEX, JSON.stringify(index.slice(0, 300)));
+  } catch { /* a full or blocked store only costs the memory */ }
+}
+
+let saveTimer = 0;
+/** The open song's mix and practice settings, saved a moment after they stop changing. */
+function saveSongState() {
+  const id = state.song?.songId;
+  if (!id) return;
+  window.clearTimeout(saveTimer);
+  saveTimer = window.setTimeout(() => {
+    writeSongMemory(id, {
+      on: Object.fromEntries(state.stems.map(stem => [stem.key, stem.on])),
+      gain: Object.fromEntries(state.stems.map(stem => [stem.key, stem.gain])),
+      rate: player.rate,
+      semitones: player.semitones,
+      loop: player.loop,
+      loops: state.loops,
+      bpmFactor: state.bpmFactor,
+    });
+  }, 400);
+}
+
+/** Put the open song back the way it was left. Once per song. */
+function restoreSongState() {
+  const id = state.song?.songId;
+  if (!id || state.restoredFor === id) return;
+  state.restoredFor = id;
+  const memory = songMemory(id);
+  state.stems.forEach(stem => {
+    if (memory.on && stem.key in memory.on) stem.on = memory.on[stem.key];
+    if (memory.gain && stem.key in memory.gain) stem.gain = memory.gain[stem.key];
+  });
+  state.loops = Array.isArray(memory.loops) ? memory.loops : [];
+  state.bpmFactor = [0.5, 1, 2].includes(memory.bpmFactor) ? memory.bpmFactor : 1;
+  if (memory.loop && memory.loop.b - memory.loop.a > 0.05) player.setLoop(memory.loop.a, memory.loop.b, Boolean(memory.loop.on));
+  if (memory.rate || memory.semitones) void player.setPractice({ rate: memory.rate || 1, semitones: memory.semitones || 0 });
+  renderPractice();
+}
+
+/* ------------------------------------------------------------------ *
+ * Listening: tempo, beats, key and chords, from the stems.
+ * ------------------------------------------------------------------ */
+
+/** The stems as the analysis wants them: mono, at a quarter of the rate. */
+function analysisInput() {
+  const mono = key => {
+    const stem = state.stems.find(item => item.key === key);
+    return stem ? downmix(stem.buffer.getChannelData(0), stem.buffer.getChannelData(1), 4) : null;
+  };
+  const drums = mono('drums');
+  const instrumental = mono('instrumental');
+  const harmonyParts = ['guitar', 'piano', 'other'].map(mono).filter(Boolean);
+  const bass = mono('bass');
+  const harmony = harmonyParts.length ? sumMono(bass ? harmonyParts : harmonyParts) : instrumental;
+  const pulse = drums || instrumental || sumMono(state.stems.map(stem => mono(stem.key)));
+  return { pulse, harmony: harmony || pulse, bass, duration: state.song.duration || player.duration };
+}
+
+async function startAnalysis() {
+  const song = state.song;
+  const id = song?.songId;
+  if (!id || state.analysedFor === id) return;
+  state.analysedFor = id;
+  const memory = songMemory(id);
+  if (memory.analysis?.version === 1) { applyAnalysis(memory.analysis); return; }
+  el('analysis-chip').hidden = false;
+  try {
+    const input = analysisInput();
+    const transfer = [input.pulse.buffer, input.harmony.buffer, input.bass?.buffer].filter((item, index, all) => item && all.indexOf(item) === index);
+    const result = await analysisJob('analyse', input, transfer);
+    if (state.song !== song) return;
+    writeSongMemory(id, { analysis: result });
+    applyAnalysis(result);
+  } catch (error) {
+    if (state.song === song) toast(`Couldn't work out the tempo and chords (${cleanError(error)}).`, true);
+  } finally {
+    if (state.song === song) el('analysis-chip').hidden = true;
+  }
+}
+
+/** The tempo as counted: what was detected, halved or doubled if the person says so. */
+function currentBpm() {
+  return state.analysis ? state.analysis.bpm * state.bpmFactor : 0;
+}
+
+/** Which of every four beats starts a bar: the one where the chords most often change. */
+function downbeatFromChords(beats, chords) {
+  const scores = [0, 0, 0, 0];
+  chords.forEach(chord => {
+    if (chord.start <= 0.01) return;
+    let nearest = -1;
+    let best = 0.2;
+    for (let i = 0; i < beats.length; i += 1) {
+      const gap = Math.abs(beats[i] - chord.start);
+      if (gap < best) { best = gap; nearest = i; }
+    }
+    if (nearest >= 0) scores[nearest % 4] += 1;
+  });
+  let phase = 0;
+  for (let p = 1; p < 4; p += 1) if (scores[p] > scores[phase]) phase = p;
+  return phase;
+}
+
+/** The beat grid at the counted tempo. */
+function beatGrid() {
+  const a = state.analysis;
+  if (!a) return { beats: [], downbeat: 0 };
+  if (state.bpmFactor === 1) return { beats: a.beats, downbeat: a.downbeat };
+  let beats;
+  if (state.bpmFactor === 2) {
+    beats = [];
+    a.beats.forEach((beat, i) => {
+      beats.push(beat);
+      if (i + 1 < a.beats.length) beats.push((beat + a.beats[i + 1]) / 2);
+    });
+  } else {
+    // Every other beat: the half that more of the chord changes land on.
+    const even = a.beats.filter((_, i) => i % 2 === 0);
+    const odd = a.beats.filter((_, i) => i % 2 === 1);
+    const hits = list => a.chords.filter(chord => list.some(beat => Math.abs(beat - chord.start) < 0.15)).length;
+    beats = hits(odd) > hits(even) ? odd : even;
+  }
+  return { beats, downbeat: downbeatFromChords(beats, a.chords) };
+}
+
+function applyAnalysis(analysis) {
+  state.analysis = analysis;
+  const grid = beatGrid();
+  player.setGrid(grid.beats, grid.downbeat, currentBpm());
+  renderAnalysis();
+}
+
+/** The key and tempo chips, the bar lines and the chord lane. */
+function renderAnalysis() {
+  const a = state.analysis;
+  el('key-chip').hidden = !a;
+  el('bpm-chip').hidden = !a;
+  if (!a) {
+    el('chord-lane').hidden = true;
+    el('chord-lane').innerHTML = '';
+    el('bar-ticks').innerHTML = '';
+    renderChordNow(true);
+    return;
+  }
+  const semitones = player.semitones;
+  el('key-chip-label').textContent = keyLabel(a.key, semitones);
+  el('key-chip').classList.toggle('shifted', semitones !== 0);
+  el('key-chip').title = semitones ? `Originally ${a.key.name}, moved ${semitones > 0 ? 'up' : 'down'} ${Math.abs(semitones)}` : 'The song\'s key, as heard';
+  const bpm = currentBpm() * player.rate;
+  el('bpm-chip-label').textContent = `${Math.round(bpm)} BPM`;
+  el('bpm-chip').classList.toggle('shifted', player.rate !== 1);
+  el('bpm-chip').title = player.rate !== 1 ? `${Math.round(currentBpm())} BPM at full speed` : 'The tempo, as heard';
+  const duration = player.duration || state.song?.duration || 1;
+  const pct = t => `${(t / duration * 100).toFixed(3)}%`;
+  const grid = beatGrid();
+  el('bar-ticks').innerHTML = grid.beats
+    .filter((_, i) => (i - grid.downbeat) % 4 === 0)
+    .map(beat => `<i style="left:${pct(beat)}"></i>`).join('');
+  el('chord-lane').hidden = !a.chords.length;
+  el('chord-lane').innerHTML = a.chords.map((chord, i) => {
+    const label = chordLabel(chord, a.key, semitones);
+    return `<span class="chord ${chord.root < 0 ? 'nc' : ''}" data-i="${i}" style="left:${pct(chord.start)};width:${pct(chord.end - chord.start)}" title="${label} · ${formatTime(chord.start)}">${label}</span>`;
+  }).join('');
+  shownChord = -2;
+  renderChordNow(true);
+}
+
+/** The chord under the playhead, big, and the next one; the lane follows. */
+let shownChord = -2;
+function renderChordNow(force = false) {
+  const a = state.analysis;
+  if (!a || !a.chords.length) {
+    el('chord-now-name').textContent = '—';
+    el('chord-next').textContent = a ? '' : (state.song ? '' : '');
+    shownChord = -2;
+    return;
+  }
+  const at = player.position;
+  let index = a.chords.findIndex(chord => at >= chord.start && at < chord.end);
+  if (index < 0) index = a.chords.length - 1;
+  if (index === shownChord && !force) return;
+  shownChord = index;
+  const now = a.chords[index];
+  const next = a.chords.slice(index + 1).find(chord => chord.root >= 0);
+  el('chord-now-name').textContent = chordLabel(now, a.key, player.semitones);
+  el('chord-next').textContent = next ? `then ${chordLabel(next, a.key, player.semitones)}` : '';
+  el('chord-lane').querySelectorAll('.chord.now').forEach(node => node.classList.remove('now'));
+  el('chord-lane').querySelector(`[data-i="${index}"]`)?.classList.add('now');
+}
+
+/* ------------------------------------------------------------------ *
+ * Practice: speed, key, loops, click.
+ * ------------------------------------------------------------------ */
+
+const KEY_RANGE = 6;
+
+async function setSpeed(percent) {
+  const rate = Math.max(50, Math.min(150, Math.round(percent / 5) * 5)) / 100;
+  await player.setPractice({ rate });
+  renderPractice();
+  renderAnalysis();
+  saveSongState();
+}
+
+async function setKey(semitones) {
+  const next = Math.max(-KEY_RANGE, Math.min(KEY_RANGE, semitones));
+  await player.setPractice({ semitones: next });
+  renderPractice();
+  renderAnalysis();
+  saveSongState();
+}
+
+/** A loop by default: from the start of the bar being heard, four bars long; ten seconds without a beat grid. */
+function defaultLoop() {
+  const at = player.position;
+  const grid = beatGrid();
+  if (grid.beats.length > 8) {
+    const start = player.barStartBefore(at);
+    const startIndex = grid.beats.findIndex(beat => beat >= start - 0.02);
+    const end = grid.beats[startIndex + 16] ?? player.duration;
+    return { a: start, b: end };
+  }
+  return { a: at, b: Math.min(player.duration, at + 10) };
+}
+
+function toggleLoop() {
+  if (!player.loaded) return;
+  const { a, b, on } = player.loop;
+  if (b - a > 0.05) player.setLoop(a, b, !on);
+  else { const loop = defaultLoop(); player.setLoop(loop.a, loop.b, true); }
+  renderPractice();
+  saveSongState();
+}
+
+function keepLoop() {
+  const { a, b } = player.loop;
+  if (b - a <= 0.05) { toast('Drag across the waveform to choose a section first.'); return; }
+  if (state.loops.some(loop => Math.abs(loop.a - a) < 0.01 && Math.abs(loop.b - b) < 0.01)) { toast('That loop is already kept.'); return; }
+  const grid = beatGrid();
+  const barOf = t => {
+    const index = grid.beats.findIndex(beat => beat >= t - 0.05);
+    return index < 0 ? 0 : Math.floor((index - grid.downbeat) / 4) + 1;
+  };
+  const name = grid.beats.length > 8 ? `Bars ${Math.max(1, barOf(a))}–${Math.max(1, barOf(b) - 1)}` : `${formatTime(a)}–${formatTime(b)}`;
+  state.loops.push({ id: `${Date.now()}`, name, a, b });
+  renderPractice();
+  saveSongState();
+  toast('Loop kept. Find it under the bookmark; double-click its name to rename it.');
+}
+
+function renderPractice() {
+  const rate = player.rate;
+  const speed = el('speed');
+  if (document.activeElement !== speed) speed.value = String(Math.round(rate * 100));
+  speed.style.setProperty('--fill', `${(rate * 100 - 50)}%`);
+  el('speed-label').textContent = `${Math.round(rate * 100)}%`;
+  el('speed-label').classList.toggle('changed', rate !== 1);
+  el('key-label').textContent = player.semitones > 0 ? `+${player.semitones}` : String(player.semitones);
+  el('key-label').classList.toggle('changed', player.semitones !== 0);
+  const { a, b, on } = player.loop;
+  const hasLoop = b - a > 0.05;
+  el('loop-toggle').setAttribute('aria-pressed', String(on));
+  el('loop-label').textContent = hasLoop ? `${formatTime(a)}–${formatTime(b)}` : 'Loop';
+  el('click-toggle').setAttribute('aria-pressed', String(player.metronome));
+  el('click-menu-btn').classList.toggle('lit', settings.countIn);
+  // The loop on the waveform.
+  const region = el('loop-region');
+  region.hidden = !hasLoop;
+  if (hasLoop && player.duration) {
+    region.style.left = `${a / player.duration * 100}%`;
+    region.style.width = `${(b - a) / player.duration * 100}%`;
+    region.classList.toggle('off', !on);
+  }
+  el('loops-count').textContent = state.loops.length ? String(state.loops.length) : '';
+  if (!el('export-dialog').hidden) renderExport();
+}
+
+/** Kept loops: keep the one set now, go to one, rename one (double-click), forget one. */
+function openLoops(anchor) {
+  const menu = el('menu');
+  const { a, b, on } = player.loop;
+  const hasLoop = b - a > 0.05;
+  menu.innerHTML = `
+    <button data-do="keep" ${hasLoop ? '' : 'disabled'}>${icon('bookmark-plus', 16)}Keep this loop<small>${hasLoop ? `${formatTime(a)}–${formatTime(b)}` : 'drag across the waveform first'}</small></button>
+    ${state.loops.length ? '<div class="menu-head">Kept loops</div>' : ''}
+    ${state.loops.map(loop => {
+      const active = on && Math.abs(loop.a - a) < 0.01 && Math.abs(loop.b - b) < 0.01;
+      return `<div class="mix-item loop-row ${active ? 'active' : ''}" data-id="${loop.id}">
+        <button class="use">${icon('repeat', 16)}<span class="name">${escapeHtml(loop.name)}</span><small>${formatTime(loop.a)}–${formatTime(loop.b)}</small></button>
+        <button class="mix-export forget" title="Forget this loop" aria-label="Forget ${escapeHtml(loop.name)}">${icon('x', 16)}</button>
+      </div>`;
+    }).join('')}`;
+  const rect = anchor.getBoundingClientRect();
+  menu.hidden = false;
+  menu.style.top = `${Math.min(window.innerHeight - menu.offsetHeight - 8, rect.bottom + 6)}px`;
+  menu.style.left = `${Math.max(8, Math.min(window.innerWidth - menu.offsetWidth - 8, rect.left))}px`;
+  menu.querySelector('[data-do="keep"]').addEventListener('click', () => { closeMenu(); keepLoop(); });
+  menu.querySelectorAll('.loop-row').forEach(row => {
+    const loop = state.loops.find(item => item.id === row.dataset.id);
+    const name = row.querySelector('.name');
+    row.querySelector('.use').addEventListener('click', event => {
+      if (name.isContentEditable) { event.stopPropagation(); return; }
+      closeMenu();
+      player.setLoop(loop.a, loop.b, true);
+      renderPractice();
+      saveSongState();
+    });
+    row.querySelector('.use').addEventListener('dblclick', event => {
+      event.stopPropagation();
+      name.contentEditable = 'true';
+      name.focus();
+      document.getSelection()?.selectAllChildren(name);
+    });
+    const finish = () => {
+      if (!name.isContentEditable) return;
+      name.contentEditable = 'false';
+      loop.name = name.textContent.trim().slice(0, 40) || loop.name;
+      name.textContent = loop.name;
+      saveSongState();
+    };
+    name.addEventListener('blur', finish);
+    name.addEventListener('click', event => { if (name.isContentEditable) event.stopPropagation(); });
+    name.addEventListener('keydown', event => {
+      if (event.key === 'Enter') { event.preventDefault(); finish(); }
+      if (event.key === 'Escape') { name.textContent = loop.name; finish(); }
+      event.stopPropagation();
+    });
+    row.querySelector('.forget').addEventListener('click', event => {
+      event.stopPropagation();
+      state.loops = state.loops.filter(item => item !== loop);
+      row.remove();
+      renderPractice();
+      saveSongState();
+    });
+  });
+  // Clicks inside the menu (renaming, forgetting) keep it open; anywhere else closes it.
+  const outside = event => { if (!menu.contains(event.target)) { closeMenu(); document.removeEventListener('mousedown', outside); } };
+  window.setTimeout(() => document.addEventListener('mousedown', outside), 0);
+}
+
+const escapeHtml = text => String(text).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+
+/* ------------------------------------------------------------------ *
+ * Ready-made mixes
+ * ------------------------------------------------------------------ */
+
+const VOCALS = ['vocals', 'lead_vocals', 'backing_vocals'];
+const MIXES = [
+  { id: 'karaoke', label: 'Karaoke', hint: 'No lead vocal', heard: stem => stem.key !== 'lead_vocals' && stem.key !== 'vocals', needs: ['lead_vocals', 'vocals'] },
+  { id: 'instrumental', label: 'Instrumental', hint: 'No vocals at all', heard: stem => !VOCALS.includes(stem.key), needs: VOCALS },
+  { id: 'acapella', label: 'A cappella', hint: 'Vocals only', heard: stem => VOCALS.includes(stem.key), needs: VOCALS },
+  { id: 'drumless', label: 'No drums', hint: 'Play along on drums', heard: stem => stem.key !== 'drums', needs: ['drums'] },
+  { id: 'bassless', label: 'No bass', hint: 'Play along on bass', heard: stem => stem.key !== 'bass', needs: ['bass'] },
+  { id: 'guitarless', label: 'No guitar', hint: 'Play along on guitar', heard: stem => stem.key !== 'guitar', needs: ['guitar'] },
+  { id: 'keysless', label: 'No keys', hint: 'Play along on keys', heard: stem => stem.key !== 'piano', needs: ['piano'] },
+  { id: 'rhythm', label: 'Drums + bass', hint: 'The rhythm section', heard: stem => stem.key === 'drums' || stem.key === 'bass', needs: ['drums'] },
+  { id: 'everything', label: 'Everything', hint: 'All stems on', heard: () => true, needs: [] },
+];
+
+function availableMixes() {
+  const keys = state.stems.map(stem => stem.key);
+  return MIXES.filter(mix => !mix.needs.length || mix.needs.some(key => keys.includes(key)));
+}
+
+function applyMix(mix) {
+  state.stems.forEach(stem => { stem.on = mix.heard(stem); });
+  state.audition = null;
+  updateStems();
+  remix();
+  saveSongState();
+}
+
+function openMixes(anchor) {
+  const menu = el('menu');
+  const mixes = availableMixes();
+  menu.innerHTML = `<div class="menu-head">Listen to</div>${mixes.map(mix => `
+    <div class="mix-item">
+      <button data-apply="${mix.id}">${icon('sliders-horizontal', 16)}${mix.label}<small>${mix.hint}</small></button>
+      ${mix.id === 'everything' ? '' : `<button class="mix-export" data-export="${mix.id}" title="Export ${mix.label} as one ${formatExt().toUpperCase()} file">${icon('upload', 16)}</button>`}
+    </div>`).join('')}`;
+  const rect = anchor.getBoundingClientRect();
+  menu.hidden = false;
+  menu.style.top = `${Math.min(window.innerHeight - menu.offsetHeight - 8, rect.bottom + 6)}px`;
+  menu.style.left = `${Math.max(8, rect.right - menu.offsetWidth)}px`;
+  menu.querySelectorAll('[data-apply]').forEach(button => button.addEventListener('click', () => {
+    closeMenu();
+    applyMix(MIXES.find(mix => mix.id === button.dataset.apply));
+  }));
+  menu.querySelectorAll('[data-export]').forEach(button => button.addEventListener('click', () => {
+    closeMenu();
+    const mix = MIXES.find(item => item.id === button.dataset.export);
+    void exportNow('mix', null, { label: mix.label, stems: state.stems.map(stem => ({ ...stem, on: mix.heard(stem) })) });
+  }));
+  window.setTimeout(() => document.addEventListener('click', closeMenu, { once: true }), 0);
+}
+
+/* ------------------------------------------------------------------ *
+ * The waveform: click to jump, drag to loop, drag a loop's edge to move it.
+ * ------------------------------------------------------------------ */
+
+/** The nearest beat, when the beats are known and Alt isn't held. */
+function snapToBeat(t, event) {
+  const { beats } = beatGrid();
+  if (!beats.length || event?.altKey) return t;
+  let best = t;
+  let gap = Infinity;
+  for (const beat of beats) { const d = Math.abs(beat - t); if (d < gap) { gap = d; best = beat; } }
+  return gap < 0.6 ? best : t;
+}
+
+function wireWaveform() {
+  const wrap = el('song-wave-wrap');
+  let drag = null;
+  const timeAt = event => {
+    const rect = wrap.getBoundingClientRect();
+    return Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)) * player.duration;
+  };
+  wrap.addEventListener('mousedown', event => {
+    if (event.button !== 0 || !player.loaded) return;
+    const edge = event.target.dataset?.edge;
+    drag = { x: event.clientX, start: timeAt(event), edge, moved: Boolean(edge) };
+    event.preventDefault();
+  });
+  window.addEventListener('mousemove', event => {
+    if (!drag) return;
+    if (!drag.moved && Math.abs(event.clientX - drag.x) < 5) return;
+    drag.moved = true;
+    wrap.classList.add('dragging');
+    const t = snapToBeat(timeAt(event), event);
+    let { a, b } = player.loop;
+    if (drag.edge === 'a') a = t;
+    else if (drag.edge === 'b') b = t;
+    else { a = snapToBeat(drag.start, event); b = t; }
+    drag.a = Math.min(a, b);
+    drag.b = Math.max(a, b);
+    // Shown as it's drawn; applied when it's let go.
+    const region = el('loop-region');
+    region.hidden = false;
+    region.classList.remove('off');
+    region.style.left = `${drag.a / player.duration * 100}%`;
+    region.style.width = `${(drag.b - drag.a) / player.duration * 100}%`;
+  });
+  window.addEventListener('mouseup', event => {
+    if (!drag) return;
+    const done = drag;
+    drag = null;
+    wrap.classList.remove('dragging');
+    if (done.moved && done.b - done.a > 0.2) {
+      player.setLoop(done.a, done.b, true);
+      renderPractice();
+      saveSongState();
+    } else if (!done.moved) {
+      player.seek(timeAt(event));
+    } else renderPractice();
+  });
+  el('chord-lane').addEventListener('click', event => {
+    const chord = state.analysis?.chords[Number(event.target.dataset?.i)];
+    if (chord) player.seek(chord.start);
+  });
+}
+
+/* ------------------------------------------------------------------ *
  * Transport
  * ------------------------------------------------------------------ */
 
@@ -1166,6 +1919,8 @@ function renderPlayhead() {
   if (document.activeElement !== seek) seek.value = String(position);
   seek.style.setProperty('--fill', `${fraction * 100}%`);
   el('playhead').style.left = `${fraction * 100}%`;
+  // The played part of every waveform, and the line through the stem rows.
+  document.documentElement.style.setProperty('--play', `${fraction * 100}%`);
   const miniSeek = el('mini-seek');
   if (document.activeElement !== miniSeek) miniSeek.value = String(position);
   miniSeek.style.setProperty('--fill', `${fraction * 100}%`);
@@ -1180,10 +1935,17 @@ function renderPlayhead() {
   }
 }
 player.subscribe(renderTransport);
+// A loop left by seeking past its end, a stop: the practice row follows the player.
+let shownLoopKey = '';
+player.subscribe(() => {
+  const key = `${player.loop.on}|${player.loop.a}|${player.loop.b}`;
+  if (key !== shownLoopKey) { shownLoopKey = key; renderPractice(); }
+  renderChordNow(true);
+});
 // The playhead moves on the display's own clock while the song plays, and
 // not at all while it doesn't.
 (function tick() {
-  if (state.song && player.playing) renderPlayhead();
+  if (state.song && player.playing) { renderPlayhead(); renderChordNow(); }
   requestAnimationFrame(tick);
 })();
 
@@ -1216,10 +1978,10 @@ fileInput.addEventListener('change', () => { onFiles(fileInput.files); fileInput
 const dropZone = el('drop-zone');
 dropZone.addEventListener('dragover', event => { event.preventDefault(); dropZone.classList.add('drag-over'); });
 dropZone.addEventListener('dragleave', () => dropZone.classList.remove('drag-over'));
-dropZone.addEventListener('drop', event => { event.preventDefault(); dropZone.classList.remove('drag-over'); onFiles(event.dataTransfer.files); });
+dropZone.addEventListener('drop', event => { event.preventDefault(); dropZone.classList.remove('drag-over'); onFiles(droppedFiles(event.dataTransfer.files)); });
 // Dropping anywhere on the song page while a song is open replaces it.
 el('page-split').addEventListener('dragover', event => event.preventDefault());
-el('page-split').addEventListener('drop', event => { event.preventDefault(); if (state.song) onFiles(event.dataTransfer.files); });
+el('page-split').addEventListener('drop', event => { event.preventDefault(); if (state.song) onFiles(droppedFiles(event.dataTransfer.files)); });
 
 el('play-pause').addEventListener('click', () => (player.playing ? player.pause() : player.play()));
 el('stop').addEventListener('click', () => player.stop());
@@ -1237,10 +1999,7 @@ function miniBar() { el('mini-transport').hidden = true; }
 new IntersectionObserver(entries => { songCardVisible = entries[0].isIntersecting; miniBar(); }, { root: el('page-split').parentElement, threshold: 0 })
   .observe(el('song-card'));
 player.subscribe(miniBar);
-el('song-wave-wrap').addEventListener('click', event => {
-  const rect = event.currentTarget.getBoundingClientRect();
-  player.seek((event.clientX - rect.left) / rect.width * player.duration);
-});
+wireWaveform();
 const volume = el('volume');
 const applyVolume = () => {
   player.setVolume(Number(volume.value));
@@ -1259,6 +2018,14 @@ document.addEventListener('keydown', event => {
     event.preventDefault();
     if (player.playing) player.pause(); else player.play();
   }
+  if (typing || !state.song || !state.stems.length || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (!el('export-dialog').hidden || !el('activate').hidden) return;
+  if (event.key === 'l' || event.key === 'L') toggleLoop();
+  else if (event.key === 'c' || event.key === 'C') el('click-toggle').click();
+  else if (event.key === '[') void setSpeed(player.rate * 100 - 5);
+  else if (event.key === ']') void setSpeed(player.rate * 100 + 5);
+  else if (event.key === '-') void setKey(player.semitones - 1);
+  else if (event.key === '=' || event.key === '+') void setKey(player.semitones + 1);
 });
 
 el('select-all').addEventListener('click', () => {
@@ -1266,21 +2033,102 @@ el('select-all').addEventListener('click', () => {
   state.audition = null;
   updateStems();
   remix();
+  saveSongState();
 });
+el('mixes-btn').addEventListener('click', event => { event.stopPropagation(); openMixes(event.currentTarget); });
+el('open-export').addEventListener('click', openExport);
+
+// Practice.
+el('speed').addEventListener('input', () => {
+  el('speed-label').textContent = `${el('speed').value}%`;
+  el('speed').style.setProperty('--fill', `${Number(el('speed').value) - 50}%`);
+});
+el('speed').addEventListener('change', () => void setSpeed(Number(el('speed').value)));
+el('speed-down').addEventListener('click', () => void setSpeed(player.rate * 100 - 5));
+el('speed-up').addEventListener('click', () => void setSpeed(player.rate * 100 + 5));
+el('key-down').addEventListener('click', () => void setKey(player.semitones - 1));
+el('key-up').addEventListener('click', () => void setKey(player.semitones + 1));
+el('loop-toggle').addEventListener('click', toggleLoop);
+el('loops-btn').addEventListener('click', event => { event.stopPropagation(); openLoops(event.currentTarget); });
+el('click-toggle').addEventListener('click', () => {
+  if (!state.analysis) { toast(state.song ? 'Still listening for the beat; the click is ready in a moment.' : 'Open a song first.'); return; }
+  player.setMetronome(!player.metronome);
+  renderPractice();
+});
+el('click-menu-btn').addEventListener('click', event => { event.stopPropagation(); openClickMenu(event.currentTarget); });
+
+/** Count-in on or off, and how loud the click is. */
+function openClickMenu(anchor) {
+  const menu = el('menu');
+  menu.innerHTML = `
+    <button data-do="countin" role="menuitemcheckbox" aria-checked="${settings.countIn}">${icon(settings.countIn ? 'check' : 'timer', 16)}Count-in<small>a bar of clicks before playing</small></button>
+    <div class="menu-head">Click volume</div>
+    <div class="menu-range"><input type="range" id="click-level" min="0" max="1" step="0.05" value="${settings.metronomeLevel}" aria-label="Click volume" style="--fill:${settings.metronomeLevel * 100}%"></div>`;
+  const rect = anchor.getBoundingClientRect();
+  menu.hidden = false;
+  menu.style.top = `${Math.min(window.innerHeight - menu.offsetHeight - 8, rect.bottom + 6)}px`;
+  menu.style.left = `${Math.max(8, Math.min(window.innerWidth - menu.offsetWidth - 8, rect.right - menu.offsetWidth))}px`;
+  menu.querySelector('[data-do="countin"]').addEventListener('click', () => {
+    settings.countIn = !settings.countIn;
+    saveSettings();
+    player.countInBars = settings.countIn ? 1 : 0;
+    closeMenu();
+    renderPractice();
+    toast(settings.countIn ? (state.analysis ? 'Count-in on: a bar of clicks before the song plays.' : 'Count-in on; it starts working once the beat is found.') : 'Count-in off.');
+  });
+  const level = menu.querySelector('#click-level');
+  level.addEventListener('input', () => {
+    settings.metronomeLevel = Number(level.value);
+    level.style.setProperty('--fill', `${settings.metronomeLevel * 100}%`);
+    player.setMetronomeLevel(settings.metronomeLevel);
+    saveSettings();
+  });
+  const outside = event => { if (!menu.contains(event.target)) { closeMenu(); document.removeEventListener('mousedown', outside); } };
+  window.setTimeout(() => document.addEventListener('mousedown', outside), 0);
+}
+player.countInBars = settings.countIn ? 1 : 0;
+player.setMetronomeLevel(settings.metronomeLevel);
+el('practice-reset').addEventListener('click', async () => {
+  await player.setPractice({ rate: 1, semitones: 0 });
+  player.setLoop(player.loop.a, player.loop.b, false);
+  renderPractice();
+  renderAnalysis();
+  saveSongState();
+});
+const setBpmFactor = factor => {
+  if (!state.analysis) return;
+  const next = Math.max(0.5, Math.min(2, state.bpmFactor * factor));
+  if (next === state.bpmFactor) return;
+  state.bpmFactor = next;
+  applyAnalysis(state.analysis);
+  saveSongState();
+};
+el('bpm-half').addEventListener('click', () => setBpmFactor(0.5));
+el('bpm-double').addEventListener('click', () => setBpmFactor(2));
 
 el('export-mode').querySelectorAll('button').forEach(button => button.addEventListener('click', () => {
   settings.exportMode = button.dataset.mode;
   saveSettings();
   renderExport();
 }));
-initDropdown('export-format');
-initDropdown('export-rate', value => { settings.sampleRate = Number(value); saveSettings(); });
-initDropdown('export-bits', value => { settings.bitDepth = Number(value); saveSettings(); });
+initDropdown('export-format', value => { settings.format = value; saveSettings(); renderExport(); });
+initDropdown('export-kbps', value => { settings.kbps = Number(value); saveSettings(); renderExport(); });
+initDropdown('export-rate', value => { settings.sampleRate = Number(value); saveSettings(); renderExport(); });
+initDropdown('export-bits', value => { settings.bitDepth = Number(value); saveSettings(); renderExport(); });
 el('export-folder').addEventListener('click', async () => {
   const chosen = await bridge?.pickFolder?.('Where should exports go?');
   if (chosen) { settings.outputFolder = chosen; saveSettings(); renderExport(); }
 });
+el('export-folder-default').addEventListener('click', () => { settings.outputFolder = ''; saveSettings(); renderExport(); });
+el('export-folder-open').addEventListener('click', async () => {
+  try { await bridge?.openFolder?.(settings.outputFolder || state.contentFolder || await bridge.contentFolder()); } catch (error) { toast(cleanError(error), true); }
+});
+el('export-apply').addEventListener('click', () => { exportChoices.applyPractice = !exportChoices.applyPractice; renderExport(); });
+el('export-loop').addEventListener('click', () => { exportChoices.loopOnly = !exportChoices.loopOnly; renderExport(); });
 el('export-now').addEventListener('click', () => void exportNow());
+el('export-close').addEventListener('click', closeExport);
+el('export-dialog').addEventListener('click', event => { if (event.target === el('export-dialog')) closeExport(); });
+document.addEventListener('keydown', event => { if (event.key === 'Escape' && !el('export-dialog').hidden) closeExport(); });
 
 // Batch.
 const batchInput = el('batch-input');
@@ -1291,7 +2139,7 @@ el('batch-clear').addEventListener('click', () => { state.batch = state.batch.fi
 const batchDrop = el('batch-drop');
 batchDrop.addEventListener('dragover', event => { event.preventDefault(); batchDrop.classList.add('drag-over'); });
 batchDrop.addEventListener('dragleave', () => batchDrop.classList.remove('drag-over'));
-batchDrop.addEventListener('drop', event => { event.preventDefault(); batchDrop.classList.remove('drag-over'); addBatchFiles(event.dataTransfer.files); });
+batchDrop.addEventListener('drop', event => { event.preventDefault(); batchDrop.classList.remove('drag-over'); addBatchFiles(droppedFiles(event.dataTransfer.files)); });
 
 // Settings.
 el('settings-folder').addEventListener('click', async () => {
@@ -1301,7 +2149,8 @@ el('settings-folder').addEventListener('click', async () => {
 el('settings-folder-reset').addEventListener('click', () => { settings.outputFolder = ''; saveSettings(); void renderSettings(); renderExport(); });
 initDropdown('settings-rate', value => { settings.sampleRate = Number(value); saveSettings(); renderExport(); });
 initDropdown('settings-bits', value => { settings.bitDepth = Number(value); saveSettings(); renderExport(); });
-el('settings-split').addEventListener('click', () => { settings.splitVocals = !settings.splitVocals; saveSettings(); void renderSettings(); });
+initDropdown('settings-format', value => { settings.format = value; saveSettings(); renderExport(); });
+el('settings-split').addEventListener('click', () => { settings.splitVocals = !settings.splitVocals; saveSettings(); void renderSettings(); renderBatchPlan(); });
 initDropdown('settings-mode', value => { settings.mode = value; saveSettings(); renderModePicker(); });
 
 /** Quick or Full, chosen right where the song is dropped. */
@@ -1316,6 +2165,7 @@ function renderModePicker() {
   el('hd-switch-wrap').classList.toggle('on', settings.hd);
   el('settings-hd').classList.toggle('on', settings.hd);
   el('settings-hd').setAttribute('aria-checked', String(settings.hd));
+  renderBatchPlan();
 }
 const toggleHd = () => { settings.hd = !settings.hd; saveSettings(); renderModePicker(); };
 el('hd-switch').addEventListener('click', event => { event.preventDefault(); toggleHd(); });

@@ -48,6 +48,9 @@ contextBridge.exposeInMainWorld('easyStems', {
   pickFolder: title => ipcRenderer.invoke('file:pick-folder', title),
   writeFiles: (folder, files) => ipcRenderer.invoke('file:write-all', folder, files),
   reveal: target => ipcRenderer.invoke('file:reveal', target),
+  openFolder: folder => ipcRenderer.invoke('file:open-folder', folder),
+  /** Hand a stem to the operating system's drag, for dropping into a DAW. */
+  dragStem: (id, stem, tier, name) => ipcRenderer.send('file:drag-stem', id, stem, tier, name),
   contentFolder: () => ipcRenderer.invoke('app:content-folder'),
   appInfo: () => ipcRenderer.invoke('app:info'),
   openExternal: url => ipcRenderer.invoke('app:open-external', url),
