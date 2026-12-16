@@ -73,6 +73,10 @@ function createWindow() {
     },
   });
 
+  // The window only ever shows the app itself: no new windows, and no
+  // navigating away (a file dropped outside a drop zone, a stray link).
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', event => event.preventDefault());
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   mainWindow.once('ready-to-show', () => mainWindow.show());
   mainWindow.on('closed', () => { mainWindow = undefined; });

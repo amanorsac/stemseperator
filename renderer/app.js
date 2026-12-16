@@ -1234,7 +1234,7 @@ function renderLibrary() {
   el('library-list').innerHTML = entries.map(entry => `
     <div class="library-item" data-id="${entry.id}">
       <span class="tile">${icon('music', 20)}</span>
-      <button class="open"><b>${entry.name}</b><small>${formatTime(entry.duration)}</small></button>
+      <button class="open"><b>${escapeHtml(entry.name)}</b><small>${formatTime(entry.duration)}</small></button>
       <span class="tag quick" ${isQuick(entry.mode) ? '' : 'hidden'}>Quick</span>
       <span class="tag hd" ${isHd(entry.mode) ? '' : 'hidden'}>HD</span>
       <span class="tag" ${entry.split ? '' : 'hidden'}>Lead + backing</span>
@@ -1258,7 +1258,7 @@ function renderBatch() {
   list.innerHTML = state.batch.map(item => `
     <div class="batch-item ${item.status}" data-id="${item.id}">
       <span class="tile">${icon('file-audio', 20)}</span>
-      <div><b>${item.name}</b><small>${item.note || (item.status === 'queued' ? 'Waiting' : '')}</small></div>
+      <div><b>${escapeHtml(item.name)}</b><small>${escapeHtml(item.note || (item.status === 'queued' ? 'Waiting' : ''))}</small></div>
       <div class="bar" ${item.status === 'working' ? '' : 'hidden'}><i style="width:${Math.round(item.progress * 100)}%"></i></div>
       <span class="state">${{ queued: 'Queued', working: `${Math.round(item.progress * 100)}%`, done: 'Done', failed: 'Failed' }[item.status]}</span>
       <button class="remove" aria-label="Remove" ${item.status === 'working' ? 'disabled' : ''}>${icon('x', 16)}</button>
