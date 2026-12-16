@@ -526,116 +526,119 @@ async function resample(buffer, rate) {
  * Waveforms
  * ------------------------------------------------------------------ */
 
-/** Size a canvas to its box at device resolution and hand back a clean 2D context. */
+/**
+ * Size a canvas to its box in device pixels and hand back a clean 2D context
+ * that draws in device pixels too, so every column lands on a whole pixel.
+ */
 function waveCanvas(canvas) {
   const ratio = window.devicePixelRatio || 1;
-  const width = canvas.clientWidth || 300;
-  const height = canvas.clientHeight || 44;
-  canvas.width = Math.round(width * ratio);
-  canvas.height = Math.round(height * ratio);
+  canvas.width = Math.max(1, Math.round((canvas.clientWidth || 300) * ratio));
+  canvas.height = Math.max(1, Math.round((canvas.clientHeight || 44) * ratio));
   const ctx = canvas.getContext('2d');
-  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  ctx.clearRect(0, 0, width, height);
-  return { ctx, width, height };
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.imageSmoothingEnabled = false;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  return { ctx, width: canvas.width, height: canvas.height };
 }
 
-/** Peak and RMS squeezed (or stretched) to a number of columns. */
+/**
+ * Combine the cached buckets into one column per pixel: the lowest and
+ * highest sample of every bucket the column covers, RMS added as power, and
+ * the full-scale flag if any bucket has it.
+ */
 function waveColumns(wave, columns) {
-  const peak = new Float32Array(columns);
-  const rms = new Float32Array(columns);
-  const n = wave?.peak?.length || 0;
-  if (!n) return { peak, rms };
+  const out = { min: new Float32Array(columns), max: new Float32Array(columns), rms: new Float32Array(columns), clip: new Uint8Array(columns) };
+  const n = wave?.max?.length || 0;
+  if (!n) return out;
   const per = n / columns;
   for (let c = 0; c < columns; c += 1) {
     const start = Math.floor(c * per);
-    const end = Math.max(start + 1, Math.min(n, Math.floor((c + 1) * per)));
-    let top = 0, sum = 0;
+    const end = Math.min(n, Math.max(start + 1, Math.floor((c + 1) * per)));
+    let lo = 0, hi = 0, sum = 0, clip = 0;
     for (let i = start; i < end; i += 1) {
-      if (wave.peak[i] > top) top = wave.peak[i];
+      if (wave.min[i] < lo) lo = wave.min[i];
+      if (wave.max[i] > hi) hi = wave.max[i];
       sum += wave.rms[i] * wave.rms[i];
+      clip |= wave.clip[i];
     }
-    peak[c] = top;
-    rms[c] = Math.sqrt(sum / (end - start));
+    out.min[c] = lo; out.max[c] = hi; out.rms[c] = Math.sqrt(sum / (end - start)); out.clip[c] = clip;
   }
-  return { peak, rms };
+  return out;
+}
+
+/** A colour, or a left-to-right gradient when given two. */
+function waveStyle(ctx, width, colour) {
+  if (!Array.isArray(colour)) return colour;
+  const gradient = ctx.createLinearGradient(0, 0, width, 0);
+  gradient.addColorStop(0, colour[0]);
+  gradient.addColorStop(1, colour[1]);
+  return gradient;
+}
+
+/** A colour moved part of the way towards white. */
+function waveLighter(ctx, colour, amount) {
+  ctx.fillStyle = '#000';
+  ctx.fillStyle = colour; // the canvas spells any CSS colour back as #rrggbb or rgba()
+  const spelled = String(ctx.fillStyle);
+  const parts = spelled.startsWith('#')
+    ? [1, 3, 5].map(i => parseInt(spelled.slice(i, i + 2), 16))
+    : (spelled.match(/[\d.]+/g) || [255, 255, 255]).slice(0, 3).map(Number);
+  const [r, g, b] = parts.map(v => Math.round(v + (255 - v) * amount));
+  return `rgb(${r},${g},${b})`;
+}
+
+const WAVE_CLIP = '#ff3b30';
+
+/**
+ * Draw a waveform the way a DAW does: one 1-pixel column per device pixel,
+ * touching its neighbours, from the lowest to the highest sample in a lighter
+ * tone, the RMS body over it in a darker tone, a faint zero line, and columns
+ * that reach full scale in red. Full height is full scale; nothing is
+ * stretched, curved or smoothed.
+ */
+function drawWaveform(canvas, wave, { envelope, body, zero, alpha = 1 }) {
+  const { ctx, width, height } = waveCanvas(canvas);
+  const half = height / 2;
+  const y = v => Math.round(half - Math.max(-1, Math.min(1, v)) * half);
+  const columns = waveColumns(wave, width);
+  ctx.globalAlpha = alpha;
+  if (zero) {
+    ctx.fillStyle = zero;
+    ctx.fillRect(0, Math.floor(half), width, 1);
+  }
+  const pass = (style, pick) => {
+    ctx.fillStyle = style;
+    for (let x = 0; x < width; x += 1) {
+      const range = pick(x);
+      if (!range) continue;
+      const top = y(range[1]);
+      ctx.fillRect(x, top, 1, Math.max(1, y(range[0]) - top));
+    }
+  };
+  const { min, max, rms, clip } = columns;
+  const heard = x => max[x] > 0 || min[x] < 0;
+  pass(waveStyle(ctx, width, envelope), x => (heard(x) && !clip[x] ? [min[x], max[x]] : null));
+  pass(WAVE_CLIP, x => (clip[x] ? [min[x], max[x]] : null));
+  pass(waveStyle(ctx, width, body), x => (rms[x] > 0 ? [Math.max(-rms[x], min[x]), Math.min(rms[x], max[x])] : null));
+  ctx.globalAlpha = 1;
 }
 
 /**
- * Height for a level: quiet passages are lifted a little (a gentle curve, as
- * the ear hears) so the shape reads, while silence stays a hairline.
+ * The song's waveform, drawn twice: dimmed, and bright in the blue-to-violet
+ * of the app; the bright copy is revealed as the song plays.
  */
-function waveHeight(value, top, half) {
-  if (!top) return 0;
-  return Math.min(1, Math.pow(value / top, 0.6)) * (half - 1);
+function drawSongWaveform(base, played, wave) {
+  if (base) drawWaveform(base, wave, { envelope: '#94a3b8', body: '#5b6b82', zero: 'rgba(255,255,255,.10)', alpha: 0.6 });
+  if (played) drawWaveform(played, wave, { envelope: ['#a8e3fb', '#dcbcfc'], body: ['#38bdf8', '#a855f7'] });
 }
 
-/**
- * The song's waveform: one smooth shape, its peaks a soft outline around a
- * solid body. Drawn twice, dimmed and bright; the bright copy is revealed as
- * the song plays.
- */
-function drawSongShape(base, played, wave) {
-  for (const [canvas, bright] of [[base, false], [played, true]]) {
-    if (!canvas) continue;
-    const { ctx, width, height } = waveCanvas(canvas);
-    const mid = height / 2;
-    const columns = Math.max(2, Math.round(width));
-    const { peak, rms } = waveColumns(wave, columns);
-    let top = 0;
-    for (const v of peak) if (v > top) top = v;
-    const step = width / (columns - 1);
-    let paint = 'rgba(148,163,184,.30)';
-    if (bright) {
-      paint = ctx.createLinearGradient(0, 0, width, 0);
-      paint.addColorStop(0, '#38bdf8');
-      paint.addColorStop(1, '#a855f7');
-    }
-    const shape = (values, lift, alpha) => {
-      ctx.beginPath();
-      ctx.moveTo(0, mid);
-      for (let i = 0; i < columns; i += 1) ctx.lineTo(i * step, mid - waveHeight(values[i] * lift, top, mid));
-      for (let i = columns - 1; i >= 0; i -= 1) ctx.lineTo(i * step, mid + waveHeight(values[i] * lift, top, mid));
-      ctx.closePath();
-      ctx.globalAlpha = alpha;
-      ctx.fillStyle = paint;
-      ctx.fill();
-    };
-    shape(peak, 1, 0.35);
-    shape(rms, 1.4, 1);
-    ctx.globalAlpha = 1;
-    if (!bright) {
-      ctx.fillStyle = 'rgba(255,255,255,.08)';
-      ctx.fillRect(0, mid - 0.5, width, 1);
-    }
-  }
-}
-
-/**
- * A stem's waveform: thin rounded bars, a solid core with a faint outline of
- * the peaks, in the stem's colour. `top` is shared by all stems.
- */
-function drawStemBars(base, played, wave, top, color) {
-  const barW = 2;
-  const unit = 3;
-  for (const [canvas, bright] of [[base, false], [played, true]]) {
-    if (!canvas) continue;
-    const { ctx, width, height } = waveCanvas(canvas);
-    const mid = height / 2;
-    const columns = Math.max(1, Math.floor(width / unit));
-    const { peak, rms } = waveColumns(wave, columns);
-    const strength = bright ? 1 : 0.36;
-    ctx.fillStyle = color;
-    for (let i = 0; i < columns; i += 1) {
-      const x = i * unit;
-      const outline = waveHeight(peak[i], top, mid);
-      const body = Math.max(0.75, waveHeight(rms[i] * 1.4, top, mid));
-      ctx.globalAlpha = 0.35 * strength;
-      ctx.beginPath(); ctx.roundRect(x, mid - outline, barW, Math.max(1, outline * 2), 1); ctx.fill();
-      ctx.globalAlpha = strength;
-      ctx.beginPath(); ctx.roundRect(x, mid - body, barW, body * 2, 1); ctx.fill();
-    }
-    ctx.globalAlpha = 1;
-  }
+/** A stem's waveform in its own colour, dimmed and bright like the song's. */
+function drawStemWave(base, played, wave, colour) {
+  const ctx = (base || played)?.getContext('2d');
+  if (!ctx) return;
+  const envelope = waveLighter(ctx, colour, 0.45);
+  if (base) drawWaveform(base, wave, { envelope, body: colour, zero: 'rgba(255,255,255,.08)', alpha: 0.4 });
+  if (played) drawWaveform(played, wave, { envelope, body: colour });
 }
 
 /* ------------------------------------------------------------------ *

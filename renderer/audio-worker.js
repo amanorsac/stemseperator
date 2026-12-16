@@ -59,10 +59,9 @@ self.onmessage = ({ data }) => {
       const samples = new Int16Array(data.bytes, 44, Math.floor((data.bytes.byteLength - 44) / 2));
       const [left, right] = int16ToChannels(samples);
       const wave = levelsOfStereo(left, right, data.waveBuckets);
-      const songWave = levelsOfStereo(left, right, data.songBuckets);
       const level = levelOf(left, right);
-      self.postMessage({ id, result: { left, right, wave, songWave, level } },
-        [left.buffer, right.buffer, wave.peak.buffer, wave.rms.buffer, songWave.peak.buffer, songWave.rms.buffer]);
+      self.postMessage({ id, result: { left, right, wave, level } },
+        [left.buffer, right.buffer, wave.min.buffer, wave.max.buffer, wave.rms.buffer, wave.clip.buffer]);
       return;
     }
     if (type === 'mix') {

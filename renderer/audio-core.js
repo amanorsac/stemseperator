@@ -48,26 +48,42 @@ function peaksOfChannel(data, buckets) {
   return out;
 }
 
-/** Peak and RMS per bucket, 0..1, across both channels: the outline and the body of a waveform. */
-function levelsOfStereo(left, right, buckets) {
-  const peak = new Float32Array(buckets);
-  const rms = new Float32Array(buckets);
-  const per = Math.max(1, left.length / buckets);
-  for (let b = 0; b < buckets; b += 1) {
+/** An empty waveform: lowest and highest sample, RMS and a full-scale flag per bucket. */
+function emptyLevels(buckets) {
+  return { min: new Float32Array(buckets), max: new Float32Array(buckets), rms: new Float32Array(buckets), clip: new Uint8Array(buckets) };
+}
+
+/**
+ * Waveform levels read from every sample, never a skip-sampled subset. Each
+ * bucket keeps the lowest and highest sample of both channels, the RMS and
+ * whether anything reached full scale. `sources` ([{ left, right, gain }])
+ * are summed first, so a mix's waveform is the real mix. Buckets `from` to
+ * `to` are filled into `out`, so long jobs can be done a slice at a time.
+ */
+function levelsOfMix(sources, buckets, out = emptyLevels(buckets), from = 0, to = buckets) {
+  const length = sources.reduce((n, s) => Math.max(n, s.left.length), 0);
+  const per = length / buckets;
+  for (let b = from; b < to; b += 1) {
     const start = Math.floor(b * per);
-    const end = Math.min(left.length, Math.floor((b + 1) * per));
-    let top = 0, sum = 0;
+    const end = Math.min(length, Math.max(start + 1, Math.floor((b + 1) * per)));
+    let lo = 0, hi = 0, sum = 0, clip = 0;
     for (let i = start; i < end; i += 1) {
-      const l = left[i], r = right[i];
-      const a = l < 0 ? -l : l, c = r < 0 ? -r : r;
-      if (a > top) top = a;
-      if (c > top) top = c;
+      let l = 0, r = 0;
+      for (const s of sources) { l += (s.left[i] || 0) * s.gain; r += (s.right[i] || 0) * s.gain; }
+      if (l < lo) lo = l; if (l > hi) hi = l;
+      if (r < lo) lo = r; if (r > hi) hi = r;
       sum += l * l + r * r;
     }
-    peak[b] = top;
-    rms[b] = Math.sqrt(sum / Math.max(1, 2 * (end - start)));
+    if (hi >= 0.9999 || lo <= -0.9999) clip = 1;
+    out.min[b] = lo; out.max[b] = hi; out.clip[b] = clip;
+    out.rms[b] = Math.sqrt(sum / Math.max(1, 2 * (end - start)));
   }
-  return { peak, rms };
+  return out;
+}
+
+/** Waveform levels of one stereo signal. */
+function levelsOfStereo(left, right, buckets) {
+  return levelsOfMix([{ left, right, gain: 1 }], buckets);
 }
 
 /** The louder of two channels, per bucket. */
@@ -323,4 +339,4 @@ function encodeFlac(left, right, rate = RATE, bits = 16) {
   return w.bytes().slice().buffer;
 }
 
-if (typeof module !== 'undefined') module.exports = { RATE, dbToGain, int16ToChannels, mixChannels, peaksOfChannel, peaksOfStereo, levelsOfStereo, encodeWav, encodeFlac };
+if (typeof module !== 'undefined') module.exports = { RATE, dbToGain, int16ToChannels, mixChannels, peaksOfChannel, peaksOfStereo, emptyLevels, levelsOfMix, levelsOfStereo, encodeWav, encodeFlac };

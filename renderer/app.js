@@ -33,8 +33,8 @@ function stemOrder(mode, split) {
     ? ['drums', 'bass', 'guitar', 'piano', 'lead_vocals', 'backing_vocals', 'other']
     : ['drums', 'bass', 'guitar', 'piano', 'vocals', 'other'];
 }
-const WAVE_BUCKETS = 1200;
-const SONG_BUCKETS = 2400;
+const WAVE_BUCKETS = 4096;
+const SONG_BUCKETS = 8192;
 
 /* ------------------------------------------------------------------ *
  * Settings, kept in the page's own storage
@@ -72,7 +72,7 @@ const state = {
   view: 'song',
   /** The open song, or null. */
   song: null,
-  /** [{ key, label, color, icon, on, gain (dB), buffer, wave, songWave }] — waves are { peak, rms } per bucket. */
+  /** [{ key, label, color, icon, on, gain (dB), buffer, wave }] — waves are { min, max, rms, clip } per bucket. */
   stems: [],
   /** A stem heard alone without touching the switches, or null. */
   audition: null,
@@ -311,13 +311,14 @@ async function openFile(file) {
       path: bridge?.pathOf ? bridge.pathOf(file) : '',
       duration: decoded.duration,
       coverUrl: cover ? URL.createObjectURL(cover) : '',
-      wave: levelsOfStereo(decoded.getChannelData(0), decoded.getChannelData(1 % decoded.numberOfChannels), SONG_BUCKETS),
+      wave: emptyLevels(SONG_BUCKETS),
       songId: '',
       split: false,
       mode: engineMode(),
       buffer: decoded,
     };
     player.load(decoded);
+    void buildSongWave([{ left: decoded.getChannelData(0), right: decoded.getChannelData(1 % decoded.numberOfChannels), gain: 1 }]);
     renderSong();
     await separateCurrent();
   } catch (error) {
@@ -504,8 +505,8 @@ async function loadStems(id, split, mode) {
   const tier = isHd(mode) ? 'hd' : 'standard';
   const stems = await Promise.all(order.map(async key => {
     const bytes = await bridge.stemRead(id, key, tier);
-    const { left, right, wave, songWave, level } = await audioJob('decode', { bytes, waveBuckets: WAVE_BUCKETS, songBuckets: SONG_BUCKETS }, [bytes]);
-    return { key, ...STEM_DEFS[key], on: true, gain: 0, buffer: toAudioBuffer([left, right]), wave, songWave, level };
+    const { left, right, wave, level } = await audioJob('decode', { bytes, waveBuckets: WAVE_BUCKETS }, [bytes]);
+    return { key, ...STEM_DEFS[key], on: true, gain: 0, buffer: toAudioBuffer([left, right]), wave, level };
   }));
   state.stems = stems;
   markQuiet();
@@ -533,8 +534,8 @@ function markQuiet() {
 /** One stem read from the cache into the mixer's shape. */
 async function readStem(id, key, { on = true, gain = 0, tier = 'standard' } = {}) {
   const bytes = await bridge.stemRead(id, key, tier);
-  const { left, right, wave, songWave, level } = await audioJob('decode', { bytes, waveBuckets: WAVE_BUCKETS, songBuckets: SONG_BUCKETS }, [bytes]);
-  return { key, ...STEM_DEFS[key], on, gain, buffer: toAudioBuffer([left, right]), wave, songWave, level };
+  const { left, right, wave, level } = await audioJob('decode', { bytes, waveBuckets: WAVE_BUCKETS }, [bytes]);
+  return { key, ...STEM_DEFS[key], on, gain, buffer: toAudioBuffer([left, right]), wave, level };
 }
 
 /**
@@ -601,22 +602,36 @@ function remix(fresh = false) {
     player.setGains(Object.fromEntries(state.stems.map(stem => [stem.key, liveGain(stem)])));
   }
   if (state.song) {
-    // The song's waveform follows the mix: each stem at its level. Peaks add;
-    // the body adds as power, the way unrelated instruments do.
-    const peak = new Float32Array(SONG_BUCKETS);
-    const rms = new Float32Array(SONG_BUCKETS);
-    state.stems.forEach(stem => {
-      const gain = liveGain(stem);
-      if (!gain) return;
-      for (let i = 0; i < SONG_BUCKETS; i += 1) {
-        peak[i] += stem.songWave.peak[i] * gain;
-        rms[i] += (stem.songWave.rms[i] * gain) ** 2;
-      }
-    });
-    for (let i = 0; i < SONG_BUCKETS; i += 1) rms[i] = Math.sqrt(rms[i]);
-    state.song.wave = { peak, rms };
-    drawSongWave();
+    // The song's waveform follows the mix: the stems summed at their levels,
+    // sample by sample, so it is the shape of what you hear.
+    void buildSongWave(state.stems
+      .map(stem => ({ left: stem.buffer.getChannelData(0), right: stem.buffer.getChannelData(1), gain: liveGain(stem) }))
+      .filter(source => source.gain));
   }
+}
+
+/**
+ * Read the song's waveform from its samples a slice at a time, a few
+ * milliseconds per slice, so the window never stalls. A newer call (another
+ * switch flipped mid-way) takes over and the older one is dropped.
+ */
+let songWaveJob = 0;
+async function buildSongWave(sources) {
+  const job = ++songWaveJob;
+  const song = state.song;
+  const wave = emptyLevels(SONG_BUCKETS);
+  for (let from = 0; from < SONG_BUCKETS && sources.length;) {
+    const started = performance.now();
+    while (from < SONG_BUCKETS && performance.now() - started < 6) {
+      const to = Math.min(SONG_BUCKETS, from + 64);
+      levelsOfMix(sources, SONG_BUCKETS, wave, from, to);
+      from = to;
+    }
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (job !== songWaveJob || state.song !== song) return;
+  }
+  song.wave = wave;
+  drawSongWave();
 }
 
 function toggleStem(key) {
@@ -933,7 +948,7 @@ async function openFromLibrary(entry) {
     const mode = cached.hd ? 'hd' : cached.complete ? 'full' : cached.hdQuick ? 'quickhd' : 'quick';
     let split = isHd(mode) ? cached.hdVocalsSplit : cached.vocalsSplit;
     state.song = {
-      name: entry.name, path: '', duration: entry.duration, coverUrl: '', wave: { peak: new Float32Array(SONG_BUCKETS), rms: new Float32Array(SONG_BUCKETS) },
+      name: entry.name, path: '', duration: entry.duration, coverUrl: '', wave: emptyLevels(SONG_BUCKETS),
       songId: entry.id, split, mode, buffer: null,
     };
     renderSong();
@@ -1031,7 +1046,7 @@ function renderSong() {
 function drawSongWave() {
   const canvas = el('song-wave');
   if (!state.song || !canvas.clientWidth) return;
-  drawSongShape(canvas, el('song-wave-played'), state.song.wave);
+  drawSongWaveform(canvas, el('song-wave-played'), state.song.wave);
 }
 
 /**
@@ -1105,14 +1120,13 @@ function buildStems() {
 }
 
 function drawStemWaves() {
-  // One scale for every stem, so a quiet stem looks quiet next to the drums.
-  let top = 0;
-  for (const stem of state.stems) for (const v of stem.wave?.peak || []) if (v > top) top = v;
+  // Every stem on the same true scale (full height is full scale), so a quiet
+  // stem looks quiet next to the drums, as it would in a DAW.
   el('stems').querySelectorAll('.stem-row').forEach(row => {
     const stem = state.stems.find(item => item.key === row.dataset.stem);
     if (!stem) return;
     const [base, played] = row.querySelectorAll('.stem-wave canvas');
-    drawStemBars(base, played, stem.wave, top, getComputedStyle(row).getPropertyValue('--c').trim() || '#fff');
+    drawStemWave(base, played, stem.wave, getComputedStyle(row).getPropertyValue('--c').trim() || '#fff');
   });
 }
 
