@@ -4,10 +4,13 @@
 # like v0.1.0, a branch like release/v0.1.0, or a manual run with a release
 # name also publishes a Release with the installers attached.
 #
-# Signing and notarisation run only when the studio's certificates are in
-# the repository's secrets; without them the build is an unsigned test build.
-# The secrets are exported only when non-empty: an empty CSC_LINK is still
-# "set" to electron-builder, which then tries to open "" as a certificate.
+# macOS follows the Amanorsac macOS Signing Standard: the studio's Developer
+# ID certificates (organisation secrets MAC_CERT_P12 / MAC_INSTALLER_P12) are
+# re-packed as legacy .p12 and imported into a temporary keychain,
+# electron-builder signs the app inside-out with the hardened runtime and
+# notarises it with the App Store Connect API key (ASC_KEY_*), and the .dmg
+# is then signed, notarised and stapled too. Without the certificate secrets
+# the macOS build is an unsigned test build. Windows is unsigned for now.
 
 name: Build
 
@@ -25,6 +28,10 @@ on:
 
 permissions:
   contents: write
+
+concurrency:
+  group: build-${{ github.ref }}-${{ inputs.release || github.event_name }}
+  cancel-in-progress: true
 
 jobs:
   windows:
@@ -53,38 +60,249 @@ jobs:
 
   macos:
     runs-on: macos-15
-    concurrency:
-      group: macos-runner
-      cancel-in-progress: false
+    timeout-minutes: 120
     steps:
+      - name: Signing paths
+        timeout-minutes: 1
+        run: echo "KC=$RUNNER_TEMP/easystems-signing.keychain-db" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
+        timeout-minutes: 5
       - uses: actions/setup-node@v4
+        timeout-minutes: 5
         with: { node-version: "22" }
       - name: Install
+        timeout-minutes: 15
         run: |
           npm ci --ignore-scripts
           node node_modules/electron/install.js
-      - name: Build disk image
+
+      - name: Import Developer ID certificates
+        id: certs
+        timeout-minutes: 10
         env:
-          P12: ${{ secrets.MACOS_CERT_P12_BASE64 }}
-          P12_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-          NOTARY_APPLE_ID: ${{ secrets.APPLE_ID }}
-          NOTARY_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          NOTARY_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          MAC_CERT_P12: ${{ secrets.MAC_CERT_P12 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          MAC_INSTALLER_P12: ${{ secrets.MAC_INSTALLER_P12 }}
+          MAC_INSTALLER_PASSWORD: ${{ secrets.MAC_INSTALLER_PASSWORD }}
+          PW_FALLBACK_1: ${{ secrets.MAS_INSTALLER_PASSWORD }}
+          PW_FALLBACK_2: ${{ secrets.MAS_INSTALLER_P12_PASSWORD }}
+          PW_FALLBACK_3: ${{ secrets.APPLE_DIST_PASSWORD }}
+          PW_FALLBACK_4: ${{ secrets.APPLE_DIST_P12_PASSWORD }}
+          PW_FALLBACK_5: ${{ secrets.IOS_CERT_PASSWORD }}
         run: |
-          if [ -n "$P12" ]; then
-            export CSC_LINK="$P12" CSC_KEY_PASSWORD="$P12_PASSWORD"
-            if [ -n "$NOTARY_APPLE_ID" ]; then
-              export APPLE_ID="$NOTARY_APPLE_ID" APPLE_TEAM_ID="$NOTARY_TEAM_ID" APPLE_APP_SPECIFIC_PASSWORD="$NOTARY_PASSWORD"
-            fi
+          set -euo pipefail
+          if [ -z "$(printf '%s' "$MAC_CERT_P12" | tr -d '[:space:]')" ]; then
+            echo "::warning::MAC_CERT_P12 is not available to this repository: building an UNSIGNED macOS test build."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          OPENSSL="$(brew --prefix openssl@3 2>/dev/null)/bin/openssl"
+          if [ ! -x "$OPENSSL" ]; then brew install openssl@3; OPENSSL="$(brew --prefix openssl@3)/bin/openssl"; fi
+          "$OPENSSL" version
+
+          KCPW="$("$OPENSSL" rand -hex 24)"
+          echo "::add-mask::$KCPW"
+          echo "KCPW=$KCPW" >> "$GITHUB_ENV"
+          security create-keychain -p "$KCPW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPW" "$KC"
+          existing=()
+          while IFS= read -r k; do
+            [ -n "$k" ] && existing+=("$k")
+          done < <(security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')
+          security list-keychains -d user -s "$KC" ${existing[@]+"${existing[@]}"}
+          security list-keychains -d user
+
+          W="$RUNNER_TEMP/certs"; rm -rf "$W"; mkdir -p "$W"; chmod 700 "$W"
+
+          trim() { local v="$1"; v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"; printf '%s' "$v"; }
+
+          # import <label> <base64> <password candidates...>
+          import_p12() {
+            local label="$1" b64="$2"; shift 2
+            local f="$W/$label.p12"
+            printf '%s' "$b64" | tr -d '[:space:]' | base64 --decode > "$f"
+            if [ ! -s "$f" ]; then echo "::error::$label secret does not decode to a .p12"; return 1; fi
+            local cand pw n=0
+            for cand in "$@"; do
+              n=$((n+1))
+              pw="$(trim "$cand")"
+              [ -z "$pw" ] && continue   # never hand an empty password to security (it opens a dialog and hangs)
+              export P12PW="$pw"
+              rm -f "$f.pem"
+              if "$OPENSSL" pkcs12 -in "$f" -nodes -passin env:P12PW -out "$f.pem" 2>/dev/null \
+                 || "$OPENSSL" pkcs12 -legacy -in "$f" -nodes -passin env:P12PW -out "$f.pem" 2>/dev/null; then
+                "$OPENSSL" pkcs12 -export -legacy -macalg sha1 -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES \
+                  -in "$f.pem" -passout env:P12PW -out "$f.legacy.p12"
+                rm -f "$f.pem"
+                security import "$f.legacy.p12" -f pkcs12 -k "$KC" -P "$pw" -A
+                unset P12PW
+                echo "$label: imported (password candidate #$n opened it)"
+                return 0
+              fi
+            done
+            unset P12PW
+            echo "::error::$label: none of the password secrets opens this .p12"
+            return 1
+          }
+
+          import_p12 developer-id-application "$MAC_CERT_P12" \
+            "$MAC_CERT_PASSWORD" "$PW_FALLBACK_1" "$PW_FALLBACK_2" "$PW_FALLBACK_3" "$PW_FALLBACK_4" "$PW_FALLBACK_5" "$MAC_INSTALLER_PASSWORD"
+          have_installer=false
+          if [ -n "$(printf '%s' "$MAC_INSTALLER_P12" | tr -d '[:space:]')" ]; then
+            import_p12 developer-id-installer "$MAC_INSTALLER_P12" \
+              "$MAC_INSTALLER_PASSWORD" "$PW_FALLBACK_1" "$PW_FALLBACK_2" "$PW_FALLBACK_3" "$PW_FALLBACK_4" "$PW_FALLBACK_5" "$MAC_CERT_PASSWORD"
+            have_installer=true
+          else
+            echo "::warning::MAC_INSTALLER_P12 is not available to this repository; no installer identity imported."
+          fi
+          rm -rf "$W"
+
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPW" "$KC" > /dev/null
+
+          echo "Identities in the signing keychain:"
+          security find-identity -v -p codesigning "$KC"
+          APP_ID_LINE="$(security find-identity -v -p codesigning "$KC" | grep 'Developer ID Application:' | head -1 || true)"
+          if [ -z "$APP_ID_LINE" ]; then echo "::error::No 'Developer ID Application' identity found after import"; exit 1; fi
+          APP_ID_HASH="$(echo "$APP_ID_LINE" | awk '{print $2}')"
+          APP_ID_NAME="$(echo "$APP_ID_LINE" | sed -E 's/^.*"(.*)"$/\1/')"
+          echo "Application identity: $APP_ID_NAME"
+          if [ "$have_installer" = true ]; then
+            INST_LINE="$(security find-identity -v "$KC" | grep 'Developer ID Installer:' | head -1 || true)"
+            if [ -z "$INST_LINE" ]; then echo "::error::No 'Developer ID Installer' identity found after import"; exit 1; fi
+            echo "Installer identity: $(echo "$INST_LINE" | sed -E 's/^.*"(.*)"$/\1/')"
+          fi
+          {
+            echo "signed=true"
+            echo "app_hash=$APP_ID_HASH"
+            echo "csc_name=${APP_ID_NAME#Developer ID Application: }"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Write App Store Connect API key
+        id: asc
+        if: steps.certs.outputs.signed == 'true'
+        timeout-minutes: 2
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          key_id="$(printf '%s' "$ASC_KEY_ID" | tr -d '[:space:]')"
+          issuer="$(printf '%s' "$ASC_ISSUER_ID" | tr -d '[:space:]')"
+          if [ -z "$(printf '%s' "$ASC_KEY_P8" | tr -d '[:space:]')" ] || [ -z "$key_id" ] || [ -z "$issuer" ]; then
+            echo "::warning::ASC_KEY_P8 / ASC_KEY_ID / ASC_ISSUER_ID not all available: the app will be signed but NOT notarised."
+            echo "notarise=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if printf '%s' "$ASC_KEY_P8" | grep -q 'BEGIN PRIVATE KEY'; then raw="$ASC_KEY_P8"
+          else raw="$(printf '%s' "$ASC_KEY_P8" | tr -d '[:space:]' | base64 --decode)"; fi
+          if ! printf '%s' "$raw" | grep -q 'BEGIN PRIVATE KEY'; then echo "::error::ASC_KEY_P8 is neither a PEM private key nor base64 of one"; exit 1; fi
+          # Rebuild the PEM so stray spaces or lost line breaks don't matter.
+          body="$(printf '%s' "$raw" | sed -e 's/-----BEGIN PRIVATE KEY-----//' -e 's/-----END PRIVATE KEY-----//' | tr -d '[:space:]')"
+          P8="$RUNNER_TEMP/AuthKey_$key_id.p8"
+          { echo "-----BEGIN PRIVATE KEY-----"; printf '%s' "$body" | fold -w 64; echo; echo "-----END PRIVATE KEY-----"; } > "$P8"
+          chmod 600 "$P8"
+          {
+            echo "APPLE_API_KEY=$P8"
+            echo "APPLE_API_KEY_ID=$key_id"
+            echo "APPLE_API_ISSUER=$issuer"
+          } >> "$GITHUB_ENV"
+          echo "notarise=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build, sign and notarise the app
+        timeout-minutes: 60
+        env:
+          SIGNED: ${{ steps.certs.outputs.signed }}
+          CSC_NAME_IN: ${{ steps.certs.outputs.csc_name }}
+        run: |
+          set -euo pipefail
+          unset CSC_LINK CSC_KEY_PASSWORD
+          if [ "$SIGNED" = "true" ]; then
+            export CSC_KEYCHAIN="$KC" CSC_NAME="$CSC_NAME_IN"
+            security unlock-keychain -p "$KCPW" "$KC"
+            npx electron-builder --mac dmg --arm64 --x64 --publish never -c.mac.forceCodeSigning=true
           else
             export CSC_IDENTITY_AUTO_DISCOVERY=false
+            npx electron-builder --mac dmg --arm64 --x64 --publish never
           fi
-          npx electron-builder --mac dmg --arm64 --x64 --publish never
+
+      - name: Sign, notarise and staple the disk images
+        if: steps.certs.outputs.signed == 'true'
+        timeout-minutes: 45
+        env:
+          APP_HASH: ${{ steps.certs.outputs.app_hash }}
+          NOTARISE: ${{ steps.asc.outputs.notarise }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dmgs=(installer/*.dmg)
+          [ ${#dmgs[@]} -eq 2 ] || { echo "::error::expected 2 disk images, found ${#dmgs[@]}"; ls -la installer; exit 1; }
+          for app in installer/mac*/*.app; do
+            echo "== $app"
+            codesign --verify --deep --strict --verbose=2 "$app"
+            codesign -d --entitlements - --verbose=2 "$app" 2>&1 | grep -E 'Authority=Developer ID Application|flags=|Timestamp=|allow-jit|get-task-allow' || true
+            ents="$(codesign -d --entitlements - "$app" 2>&1 || true)"
+            if printf '%s' "$ents" | grep -q get-task-allow; then echo "::error::get-task-allow present in $app"; exit 1; fi
+          done
+          for dmg in "${dmgs[@]}"; do
+            echo "== $dmg"
+            codesign --force --sign "$APP_HASH" --keychain "$KC" --timestamp "$dmg"
+            codesign --verify --verbose=2 "$dmg"
+            if [ "$NOTARISE" != "true" ]; then continue; fi
+            out="$(xcrun notarytool submit "$dmg" --key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" \
+                     --wait --timeout 30m --output-format json)" || true
+            echo "$out"
+            id="$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))' 2>/dev/null || true)"
+            status="$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))' 2>/dev/null || true)"
+            echo "Notarisation submission $id: $status"
+            if [ "$status" != "Accepted" ]; then
+              [ -n "$id" ] && xcrun notarytool log "$id" --key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" || true
+              echo "::error::notarisation of $dmg was not accepted"; exit 1
+            fi
+            xcrun stapler staple "$dmg"
+            xcrun stapler validate "$dmg"
+          done
+
+      - name: Gatekeeper check
+        if: steps.certs.outputs.signed == 'true' && steps.asc.outputs.notarise == 'true'
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          check() { # <spctl args...>; must be accepted from a notarised Developer ID
+            local out; out="$(spctl "$@" 2>&1)" || { echo "$out"; echo "::error::Gatekeeper rejected: $*"; exit 1; }
+            echo "$out"
+            echo "$out" | grep -q 'source=Notarized Developer ID' || { echo "::error::not Notarized Developer ID: $*"; exit 1; }
+          }
+          for app in installer/mac*/*.app; do
+            xcrun stapler validate "$app"
+            check --assess --type execute --verbose "$app"
+          done
+          for dmg in installer/*.dmg; do
+            check --assess --type open --context context:primary-signature --verbose "$dmg"
+            mnt="$(mktemp -d)"
+            hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" > /dev/null
+            for app in "$mnt"/*.app; do
+              xcrun stapler validate "$app"
+              check --assess --type execute --verbose "$app"
+            done
+            hdiutil detach "$mnt" > /dev/null
+          done
+
       - uses: actions/upload-artifact@v4
+        timeout-minutes: 15
         with:
           name: EasyStems-macOS
           path: installer/*.dmg
+
+      - name: Remove signing keychain and API key
+        if: always()
+        timeout-minutes: 2
+        run: |
+          if [ -n "${KC:-}" ]; then security delete-keychain "$KC" 2>/dev/null || true; fi
+          rm -f "$RUNNER_TEMP"/AuthKey_*.p8
+          rm -rf "$RUNNER_TEMP/certs"
 
   release:
     if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/release/') || (github.event_name == 'workflow_dispatch' && inputs.release != '')

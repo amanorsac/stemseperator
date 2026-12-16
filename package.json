@@ -44,6 +44,10 @@
       "icon": "build/icon.icns",
       "target": [{ "target": "dmg", "arch": ["arm64"] }],
       "category": "public.app-category.music",
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.inherit.plist",
       "artifactName": "${productName}-${version}-macOS-${arch}.${ext}"
     }
   }
