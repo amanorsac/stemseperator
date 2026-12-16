@@ -43,11 +43,16 @@ const SONG_BUCKETS = 2400;
 const DEFAULT_SETTINGS = {
   sampleRate: 44100, bitDepth: 16, format: 'wav', kbps: 320, outputFolder: '', splitVocals: true, exportMode: 'stems',
   gpu: false, mode: 'full', hd: false, countIn: false, metronomeLevel: 0.7,
+  reduceTransparency: matchMedia('(prefers-reduced-transparency: reduce)').matches,
 };
 const settings = { ...DEFAULT_SETTINGS };
 try { Object.assign(settings, JSON.parse(localStorage.getItem('easy-stems.settings') || '{}')); } catch { /* defaults */ }
 // An earlier build had HD as a third mode; it is a quality switch now.
 if (settings.mode === 'hd') { settings.mode = 'full'; settings.hd = true; }
+
+/** Glass panels unless the user asked for solid ones. */
+const applyAppearance = () => document.documentElement.classList.toggle('glass', !settings.reduceTransparency);
+applyAppearance();
 
 /** What actually runs: the mode, in HD when the switch is on. */
 const engineMode = () => (settings.hd ? (settings.mode === 'quick' ? 'quickhd' : 'hd') : settings.mode);
@@ -1265,6 +1270,8 @@ async function renderSettings() {
   el('settings-hd').setAttribute('aria-checked', String(settings.hd));
   el('settings-gpu').classList.toggle('on', settings.gpu);
   el('settings-gpu').setAttribute('aria-checked', String(settings.gpu));
+  el('settings-transparency').classList.toggle('on', settings.reduceTransparency);
+  el('settings-transparency').setAttribute('aria-checked', String(settings.reduceTransparency));
   el('settings-split').setAttribute('aria-checked', String(settings.splitVocals));
   if (!bridge?.stemStatus) return;
   try {
@@ -2185,6 +2192,12 @@ el('settings-gpu').addEventListener('click', async () => {
   if (state.working) toast('Takes effect on the next song.');
 });
 void bridge?.stemConfigure?.({ provider: settings.gpu ? 'dml' : 'cpu' });
+el('settings-transparency').addEventListener('click', () => {
+  settings.reduceTransparency = !settings.reduceTransparency;
+  saveSettings();
+  applyAppearance();
+  void renderSettings();
+});
 const downloadModel = async (which) => {
   if (!bridge) return;
   el('model-bar-wrap').hidden = false;
